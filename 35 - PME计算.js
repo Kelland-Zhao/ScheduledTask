@@ -10,6 +10,16 @@ var _pme_CONFIG = {
   tfTypeSheetName: "TF Machine Type",
   sourceSheetName: "SourceData",
   sourceChunkRows: 10000,
+  // 滚动重算与防呆配置（可按需调整）
+  rollingRecalcLockDay: 5,            // 每月 <= 5 日继续滚动重算上月 YearMonth；>= 6 日锁定上月，仅滚动重算当月/跨月活跃 YearMonth
+  zeroOutputDeferDays: 3,             // AFTER PM 存在「Prod_Hours > 0 且 NetRuntime = 0」异常班次时，距今不足 3 天暂缓锁定
+  aemCompletenessMinRatio: 0.4,       // 当前月已完成日期行数低于基准(75分位) 40% 时熔断中止写入，防 AEM 同步残缺；设为 0 关闭
+  aemCompletenessMinDays: 3,          // 当前月至少有 3 个已完成日后才启用逐日完整性检查
+  aemCompletenessMinBaselineRows: 100,// 基准日行数 >= 100 时启用完整性检查
+  aemSourceLookbackDays: 150,         // 增量/定向重算按最早 PM_Date 向前预留的历史 AEM 回看天数，跳过更早季度工作簿
+  highlightFlippedStatus: true,       // 重算导致 绩效状态（好/Good <-> 差/Bad）翻转时，对 O 列单元格标色提示
+  flipHighlightColor: "#FFF2CC",      // 绩效状态翻转高亮底色（浅黄）
+  dryRun: false,                      // 试跑开关：true 时只计算并写执行日志，不修改 Master Data / KPI Summary
   aemSources: [
     { label: "2025Q1", id: "1QFvpIVWS3yv11Ujoh56cYsrBffM-zaH6Bc3h8sPCdJA", start: "2025-01-01", end: "2025-03-31" },
     { label: "2025Q2", id: "1E-Rp9v_083LXJ5DbCW1jh9Wzuh4p5gPgQP2uOn4BRvg", start: "2025-04-01", end: "2025-06-30" },
@@ -131,6 +141,176 @@ function _pme_previousMonthEnd(value) {
 }
 
 /**
+ * 返回指定日期对应的开放滚动重算 YearMonth 集合：
+ * - 始终包含当月日历月（calendarYM）与按 20 日切点归属的当期 PME 月（pmeYM），确保当月 21 日至月末仍持续同步当月 AEM 修订；
+ * - 若日期 <= rollingRecalcLockDay（默认 5 日），额外包含上个日历月（previousCalendarYM），用于月结归档后的终稿同步；
+ * - 超过锁定日后，上月 YearMonth 自动锁定不再滚动重算。
+ * @param {*} asOfDate
+ * @returns {{all: Set<string>, currentMonths: Set<string>, previousCalendarMonth: string, previousMonthEnd: string, includesPreviousMonth: boolean}}
+ */
+function _pme_getOpenRollingMonths(asOfDate) {
+  var asOfKey = _pme_dateKey(asOfDate || _pme_getTodayDateKey());
+  var match = asOfKey.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  var currentMonths = new Set();
+  var all = new Set();
+  var previousCalendarMonth = "";
+  var previousMonthEnd = "";
+  var includesPreviousMonth = false;
+  if (!match) {
+    return {
+      all: all,
+      currentMonths: currentMonths,
+      previousCalendarMonth: previousCalendarMonth,
+      previousMonthEnd: previousMonthEnd,
+      includesPreviousMonth: includesPreviousMonth,
+    };
+  }
+
+  var calendarYm = match[1] + match[2];
+  var pmeYm = _pme_getYearMonth(asOfKey);
+  var dayOfMonth = Number(match[3]);
+  var lockDay = Math.max(0, Number(_pme_CONFIG.rollingRecalcLockDay || 0));
+
+  currentMonths.add(calendarYm);
+  all.add(calendarYm);
+  if (pmeYm) {
+    currentMonths.add(pmeYm);
+    all.add(pmeYm);
+  }
+
+  previousMonthEnd = _pme_previousMonthEnd(asOfKey);
+  if (previousMonthEnd) {
+    previousCalendarMonth = previousMonthEnd.slice(0, 4) + previousMonthEnd.slice(5, 7);
+  }
+  if (lockDay > 0 && dayOfMonth <= lockDay && previousCalendarMonth) {
+    all.add(previousCalendarMonth);
+    includesPreviousMonth = true;
+  }
+
+  return {
+    all: all,
+    currentMonths: currentMonths,
+    previousCalendarMonth: previousCalendarMonth,
+    previousMonthEnd: previousMonthEnd,
+    includesPreviousMonth: includesPreviousMonth,
+  };
+}
+
+/**
+ * 检查已读取的 AEM 数据是否已包含上个日历月月末数据（用于防月结剪切尚未完成时误覆盖已达生产记录）。
+ * 优先使用按全源未筛机台统计的 maxDateByMonth；若未提供则回退扫描 aemRows。
+ * @param {Array<Array<*>>} aemRows 含表头
+ * @param {Object<string, number>} headerIndex
+ * @param {string} previousMonthEnd yyyy-MM-dd
+ * @param {Object<string, string>=} maxDateByMonth
+ * @returns {boolean}
+ */
+function _pme_hasPreviousMonthArchiveData(aemRows, headerIndex, previousMonthEnd, maxDateByMonth) {
+  if (!previousMonthEnd) return false;
+  var endOrdinal = _pme_calendarDayOrdinal(previousMonthEnd);
+  if (endOrdinal === null) return false;
+  var prevYm = previousMonthEnd.slice(0, 4) + previousMonthEnd.slice(5, 7);
+
+  if (maxDateByMonth && typeof maxDateByMonth === "object" && Object.keys(maxDateByMonth).length > 0) {
+    var maxDate = maxDateByMonth[prevYm];
+    var maxOrd = _pme_calendarDayOrdinal(maxDate);
+    return maxOrd !== null && maxOrd >= endOrdinal - 6 && maxOrd <= endOrdinal;
+  }
+
+  if (!Array.isArray(aemRows) || aemRows.length <= 1) return false;
+  var dateColumn = headerIndex && headerIndex.ProdDate;
+  if (dateColumn === undefined) return false;
+
+  for (var index = 1; index < aemRows.length; index++) {
+    var dateKey = _pme_dateKey(aemRows[index] && aemRows[index][dateColumn]);
+    var ordinal = _pme_calendarDayOrdinal(dateKey);
+    if (ordinal !== null && ordinal >= endOrdinal - 6 && ordinal <= endOrdinal) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function _pme_normalizeTargetYears(targetYear) {
+  if (targetYear == null || targetYear === "") return null;
+  var list = Array.isArray(targetYear) ? targetYear : [targetYear];
+  var set = new Set();
+  list.forEach(function (y) {
+    var text = String(y == null ? "" : y).trim();
+    if (/^\d{4}$/.test(text)) set.add(text);
+  });
+  return set.size > 0 ? set : null;
+}
+
+/**
+ * 将 yyyy-MM-dd 日期按自然日偏移指定天数。
+ * @param {string} dateKey
+ * @param {number} deltaDays
+ * @returns {string}
+ */
+function _pme_shiftDateKey(dateKey, deltaDays) {
+  var key = _pme_dateKey(dateKey);
+  var match = key.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return "";
+  var date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + Number(deltaDays || 0)));
+  return _pme_formatUtcDateKey(date);
+}
+
+/**
+ * 检查当前月 AEM SourceData 的逐日完整性（月初至昨日的已完成日期）。
+ * 若基准日行数（75 分位）达到阈值，且任一已完成日期的行数低于基准的 aemCompletenessMinRatio（默认 40%），
+ * 返回 ok = false，供主流程熔断中止写入，防止 AEM 同步残缺造成误覆盖或假翻转。
+ * @param {Object<string, number>} rowCountByDate
+ * @param {*} asOfDate
+ * @returns {{ok: boolean, checkedDays: number, baseline: number, threshold: number, incompleteDays: Array<{date: string, count: number}>}}
+ */
+function _pme_checkCurrentMonthCompleteness(rowCountByDate, asOfDate) {
+  var minRatio = Number(_pme_CONFIG.aemCompletenessMinRatio || 0);
+  var minDays = Math.max(1, Number(_pme_CONFIG.aemCompletenessMinDays || 3));
+  var minBaseline = Math.max(1, Number(_pme_CONFIG.aemCompletenessMinBaselineRows || 100));
+  if (minRatio <= 0 || !rowCountByDate || typeof rowCountByDate !== "object") {
+    return { ok: true, checkedDays: 0, baseline: 0, threshold: 0, incompleteDays: [] };
+  }
+
+  var asOfKey = _pme_dateKey(asOfDate || _pme_getTodayDateKey());
+  var match = asOfKey.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return { ok: true, checkedDays: 0, baseline: 0, threshold: 0, incompleteDays: [] };
+
+  var year = Number(match[1]);
+  var month = Number(match[2]);
+  var completedDayCount = Number(match[3]) - 1;
+  if (completedDayCount < minDays) {
+    return { ok: true, checkedDays: completedDayCount, baseline: 0, threshold: 0, incompleteDays: [] };
+  }
+
+  var ymPrefix = String(year) + "-" + String(month).padStart(2, "0") + "-";
+  var dailyEntries = [];
+  for (var day = 1; day <= completedDayCount; day++) {
+    var dateKey = ymPrefix + String(day).padStart(2, "0");
+    dailyEntries.push({ date: dateKey, count: Number(rowCountByDate[dateKey] || 0) });
+  }
+
+  var sortedCounts = dailyEntries.map(function (entry) { return entry.count; })
+    .sort(function (a, b) { return a - b; });
+  var baseline = sortedCounts[Math.floor((sortedCounts.length - 1) * 0.75)] || 0;
+  if (baseline < minBaseline) {
+    return { ok: true, checkedDays: completedDayCount, baseline: baseline, threshold: 0, incompleteDays: [] };
+  }
+
+  var threshold = Math.round(baseline * minRatio);
+  var incompleteDays = dailyEntries.filter(function (entry) {
+    return entry.count < threshold;
+  });
+  return {
+    ok: incompleteDays.length === 0,
+    checkedDays: completedDayCount,
+    baseline: baseline,
+    threshold: threshold,
+    incompleteDays: incompleteDays,
+  };
+}
+
+/**
  * 解析 AEM 来源的实际读取区间：
  * - 季度归档只读取到上个月最后一天（当前月完结后才会剪切进归档）
  * - 当前月快照从本月 1 日开始读取
@@ -240,7 +420,7 @@ function _pme_getCell(row, headerIndex, name) {
 function _pme_selectPmPlans(rows, headerIndex, targetYear, asOfDate) {
   if (!Array.isArray(rows) || rows.length <= 1) return [];
 
-  var targetYearText = targetYear == null ? "" : String(targetYear).trim();
+  var targetYearSet = _pme_normalizeTargetYears(targetYear);
   var asOfDateKey = _pme_dateKey(asOfDate || _pme_getTodayDateKey());
   var plans = [];
   for (var rowIndex = 1; rowIndex < rows.length; rowIndex++) {
@@ -253,7 +433,7 @@ function _pme_selectPmPlans(rows, headerIndex, targetYear, asOfDate) {
     var rawWorkcenter = String(_pme_getCell(row, headerIndex, "AEM#") || "").trim();
     if (_pme_hasSkippedWorkcenter(rawWorkcenter)) continue;
     if (!/^\d{4}-\d{2}-\d{2}$/.test(pmDate)) continue;
-    if (targetYearText && pmDate.slice(0, 4) !== targetYearText) continue;
+    if (targetYearSet && !targetYearSet.has(pmDate.slice(0, 4))) continue;
     if (asOfDateKey && /^\d{4}-\d{2}-\d{2}$/.test(asOfDateKey) && pmDate > asOfDateKey) continue;
 
     var workcenter = _pme_normalizeWorkcenter(rawWorkcenter);
@@ -278,6 +458,48 @@ function _pme_selectPmPlans(rows, headerIndex, targetYear, asOfDate) {
     });
   }
   return plans;
+}
+
+/**
+ * 收集 PM Data 中已标记「状态 = 取消」的 PM 计划身份键，供增量模式同步清理残留行。
+ * 若同日同机台同时存在有效未取消计划，则不视为取消。
+ * @param {Array<Array<*>>} rows 含表头行
+ * @param {Object<string, number>} headerIndex
+ * @param {number=} targetYear
+ * @param {Array<Object>=} activePlans
+ * @returns {{keys: Set<string>, serials: Set<string>}}
+ */
+function _pme_selectCancelledPmPlans(rows, headerIndex, targetYear, activePlans) {
+  var keys = new Set();
+  var serials = new Set();
+  if (!Array.isArray(rows) || rows.length <= 1) return { keys: keys, serials: serials };
+
+  var activeKeys = new Set();
+  (activePlans || []).forEach(function (plan) {
+    var key = _pme_masterDataIdentityKey(plan && plan.pmDate, plan && plan.workcenter);
+    if (key) activeKeys.add(key);
+  });
+
+  var targetYearSet = _pme_normalizeTargetYears(targetYear);
+  for (var rowIndex = 1; rowIndex < rows.length; rowIndex++) {
+    var row = rows[rowIndex] || [];
+    var category = String(_pme_getCell(row, headerIndex, "类别") || "").trim();
+    var status = String(_pme_getCell(row, headerIndex, "状态") || "").trim();
+    if (category.indexOf("PM") === -1 || status !== "取消") continue;
+
+    var pmDate = _pme_dateKey(_pme_getCell(row, headerIndex, "开始日期"));
+    var rawWorkcenter = String(_pme_getCell(row, headerIndex, "AEM#") || "").trim();
+    if (_pme_hasSkippedWorkcenter(rawWorkcenter)) continue;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(pmDate)) continue;
+    if (targetYearSet && !targetYearSet.has(pmDate.slice(0, 4))) continue;
+
+    var workcenter = _pme_normalizeWorkcenter(rawWorkcenter);
+    var identityKey = _pme_masterDataIdentityKey(pmDate, workcenter);
+    if (!identityKey || activeKeys.has(identityKey)) continue;
+    keys.add(identityKey);
+    serials.add(pmDate + workcenter);
+  }
+  return { keys: keys, serials: serials };
 }
 
 function _pme_calendarDayOrdinal(dateKey) {
@@ -540,6 +762,47 @@ function _pme_selectAfterWindow(process, shifts, afterStartShiftKey) {
   return { rows: selected, status: "未达144", totalProdHours: totalProdHours };
 }
 
+/**
+ * 检测 AFTER PM 窗口内是否存在「有工时、零产出（Prod_Hours > 0 且 NetRuntime = 0）」的疑似未录完班次。
+ * 若最晚一条异常班次距 asOfDate 不足 zeroOutputDeferDays（默认 3 天），返回 shouldDefer = true 暂缓锁定；
+ * 超过宽限期仍为零产出则自动放行，避免永久卡在未达144。
+ * @param {Array<Object>} afterShifts
+ * @param {*} asOfDate
+ * @returns {{shouldDefer: boolean, suspiciousShifts: Array<string>}}
+ */
+function _pme_checkZeroOutputDeferral(afterShifts, asOfDate) {
+  var deferDays = Math.max(0, Number(_pme_CONFIG.zeroOutputDeferDays || 0));
+  if (deferDays <= 0 || !Array.isArray(afterShifts) || afterShifts.length === 0) {
+    return { shouldDefer: false, suspiciousShifts: [] };
+  }
+
+  var suspicious = afterShifts.filter(function (shift) {
+    return _pme_number(shift && shift.prodHours) > 0 && _pme_number(shift && shift.netRuntime) <= 0;
+  });
+  if (suspicious.length === 0) {
+    return { shouldDefer: false, suspiciousShifts: [] };
+  }
+
+  var asOfOrdinal = _pme_calendarDayOrdinal(_pme_dateKey(asOfDate || _pme_getTodayDateKey()));
+  if (asOfOrdinal === null) {
+    return { shouldDefer: false, suspiciousShifts: [] };
+  }
+
+  var latestSuspiciousOrdinal = null;
+  suspicious.forEach(function (shift) {
+    var ord = _pme_calendarDayOrdinal(_pme_dateKey(shift.prodDate));
+    if (ord !== null && (latestSuspiciousOrdinal === null || ord > latestSuspiciousOrdinal)) {
+      latestSuspiciousOrdinal = ord;
+    }
+  });
+
+  var daysElapsed = latestSuspiciousOrdinal === null ? deferDays : (asOfOrdinal - latestSuspiciousOrdinal);
+  return {
+    shouldDefer: daysElapsed < deferDays,
+    suspiciousShifts: suspicious.map(function (shift) { return shift.shiftKey; }),
+  };
+}
+
 function _pme_sumShiftValues(shifts) {
   return (shifts || []).reduce(function (result, shift) {
     result.prodHours += _pme_number(shift.prodHours);
@@ -561,9 +824,10 @@ function _pme_metricValue(value) {
  * 计算 Before/After 的累计时间、AU、UPDT 和最终状态。
  * @param {Array<Object>} beforeShifts
  * @param {Array<Object>} afterShifts
+ * @param {{asOfDate?: string, checkZeroOutput?: boolean}=} options
  * @returns {Object}
  */
-function _pme_calculateMetrics(beforeShifts, afterShifts) {
+function _pme_calculateMetrics(beforeShifts, afterShifts, options) {
   var before = _pme_sumShiftValues(beforeShifts);
   var after = _pme_sumShiftValues(afterShifts);
   var beforeAU = _pme_ratio(before.netRuntime, before.plantAvailableTime);
@@ -573,6 +837,15 @@ function _pme_calculateMetrics(beforeShifts, afterShifts) {
   var productionStatus = after.prodHours >= 144 ? "生产" : "未达144";
   var updtGap = beforeUPDT !== null && afterUPDT !== null ? afterUPDT - beforeUPDT : null;
   var performanceStatus = "";
+  var deferredZeroOutputShifts = [];
+
+  if (productionStatus === "生产" && options && options.checkZeroOutput) {
+    var deferral = _pme_checkZeroOutputDeferral(afterShifts, options.asOfDate);
+    if (deferral.shouldDefer) {
+      productionStatus = "未达144";
+      deferredZeroOutputShifts = deferral.suspiciousShifts;
+    }
+  }
 
   if (productionStatus === "生产" && beforeUPDT !== null && afterUPDT !== null) {
     performanceStatus = afterUPDT <= beforeUPDT ? "好/Good" : "差/Bad";
@@ -588,6 +861,7 @@ function _pme_calculateMetrics(beforeShifts, afterShifts) {
     updtGap: _pme_metricValue(updtGap),
     productionStatus: productionStatus,
     performanceStatus: performanceStatus,
+    deferredZeroOutputShifts: deferredZeroOutputShifts,
   };
 }
 
@@ -1015,7 +1289,10 @@ function _pme_calculateKpiEvent(event, source, aemPlanIndex, headerRow, headerIn
   var lastWindow = _pme_getMaintenanceWindow(lastPlan);
   var beforeShifts = _pme_selectBeforeShifts(firstPlan.keyProcess, shifts, firstWindow.startShiftKey);
   var afterWindow = _pme_selectAfterWindow(lastPlan.keyProcess, shifts, lastWindow.afterStartShiftKey);
-  var metrics = _pme_calculateMetrics(beforeShifts, afterWindow.rows);
+  var metrics = _pme_calculateMetrics(beforeShifts, afterWindow.rows, {
+    asOfDate: source && source.asOfDate,
+    checkZeroOutput: true,
+  });
   Object.keys(metrics).forEach(function (name) {
     eventResult[name] = metrics[name];
   });
@@ -1051,17 +1328,19 @@ function _pme_isDateCoveredBySources(dateKey, coverage) {
 /**
  * 根据已读取的标准化来源计算 Master Data 行。
  * 返回数组本身，并在数组属性 warnings 中附带数据质量告警，保持接口为 Array<Array>。
- * @param {{pmPlans: Array<Object>, aemRows: Array<Array<*>>, aemHeaderIndex: Object, aemCoverage?: Array<{start: string, end: string}>, exclusionRules: Array<Object>, tfTypeMap: Object}} source
+ * @param {{pmPlans: Array<Object>, aemRows: Array<Array<*>>, aemHeaderIndex: Object, aemCoverage?: Array<{start: string, end: string}>, exclusionRules: Array<Object>, tfTypeMap: Object, asOfDate?: string}} source
  * @returns {Array<Array<*>>}
  */
 function _pme_calculateMasterRows(source) {
   var result = [];
-  var warnings = [];
+  var warnings = (source && Array.isArray(source.loadWarnings) ? source.loadWarnings.slice() : []);
+  var deferredSerials = [];
   var unmatchedPlanSerials = [];
   var aemRows = source && source.aemRows || [];
   var headerIndex = source && source.aemHeaderIndex || _pme_headerIndex(aemRows[0] || []);
   var aemPlanIndex = source && source.aemPlanIndex || _pme_buildAemPlanIndex(aemRows, headerIndex);
   var headerRow = aemRows[0] || [];
+  var asOfDate = source && source.asOfDate || _pme_getTodayDateKey();
 
   (source && source.pmPlans || []).forEach(function (plan) {
     if (_pme_isMasterDataExcluded(plan, source.exclusionRules || [])) return;
@@ -1069,7 +1348,7 @@ function _pme_calculateMasterRows(source) {
     var planRows = _pme_getAemRowsForPlan(plan, aemPlanIndex, headerRow, headerIndex);
     if (!_pme_findAemPmRecord(plan, planRows, headerIndex)) {
       warnings.push("未找到对应 AEM PM 记录: " + plan.serialNo);
-      if (_pme_isDateCoveredBySources(plan.pmDate, source && source.aemCoverage)) {
+      if (!plan.rollingRecalcOnly && _pme_isDateCoveredBySources(plan.pmDate, source && source.aemCoverage)) {
         unmatchedPlanSerials.push(plan.serialNo);
       }
       return;
@@ -1079,7 +1358,17 @@ function _pme_calculateMasterRows(source) {
     var window = _pme_getMaintenanceWindow(plan);
     var beforeShifts = _pme_selectBeforeShifts(plan.keyProcess, shifts, window.startShiftKey);
     var afterWindow = _pme_selectAfterWindow(plan.keyProcess, shifts, window.afterStartShiftKey);
-    var metrics = _pme_calculateMetrics(beforeShifts, afterWindow.rows);
+    var metrics = _pme_calculateMetrics(beforeShifts, afterWindow.rows, {
+      asOfDate: asOfDate,
+      checkZeroOutput: true,
+    });
+    if (metrics.deferredZeroOutputShifts && metrics.deferredZeroOutputShifts.length > 0) {
+      deferredSerials.push(plan.serialNo);
+      warnings.push(
+        "疑似未录完班次（有工时零产出）暂缓锁定: " + plan.serialNo +
+          " [" + metrics.deferredZeroOutputShifts.join(", ") + "]",
+      );
+    }
     var subprocess = _pme_getSubprocess(plan, source.tfTypeMap || {});
     var excluded = _pme_isKpiExcluded(plan, source.exclusionRules || []);
     result.push(_pme_buildMasterRow(plan, metrics, subprocess, { excluded: excluded }));
@@ -1099,26 +1388,34 @@ function _pme_calculateMasterRows(source) {
   });
 
   result.warnings = warnings;
+  result.deferredSerials = deferredSerials;
   result.unmatchedPlanSerials = unmatchedPlanSerials;
   result.kpiEvents = eventResults;
   return result;
 }
 
 /**
- * 增量运行只选择尚未完成生产窗口的计划，以及尚未写入 Master Data 的新计划。
- * 生产状态为“生产”的记录不再重复读取 AEM 计算；其他状态保留重算机会。
+ * 增量运行选择待计算计划：
+ * 1) 归属未关账滚动窗口（或更晚月份）的新计划；已锁定历史月中从未写入 Master Data 的空记录跳过（可用按月重算手工补跑）；
+ * 2) Master Data 中尚未完成生产窗口（状态非「生产」）的存量记录（若已锁定且已人工勾选豁免则跳过）；
+ * 3) 归属未关账滚动窗口（当月日历月、当期 PME 月，及关账锁定日前的上月）的已达「生产」计划，随最新 AEM 滚动重算；
+ * 4) 与上述计划同属一个 IM 连续保养 Event 的关联计划。
  * @param {Array<Object>} pmPlans 当前执行年份的有效 PM Plan
  * @param {Array<Array<*>>} existingRows Master Data（含表头）
+ * @param {*=} asOfDate
  * @returns {Array<Object>}
  */
-function _pme_selectIncrementalPmPlans(pmPlans, existingRows) {
+function _pme_selectIncrementalPmPlans(pmPlans, existingRows, asOfDate) {
   var rows = Array.isArray(existingRows) ? existingRows : [];
   var headerIndex = _pme_headerIndex(rows[0] || []);
   var serialColumn = headerIndex["序列号/ Serial No."];
   var productionStatusColumn = headerIndex["生产状态/ Production Status"];
   if (serialColumn === undefined || productionStatusColumn === undefined) return (pmPlans || []).slice();
 
+  var exemptColumn = headerIndex[_pme_ARCHIVE_EXEMPT_HEADER];
+  var reasonColumn = headerIndex[_pme_ARCHIVE_EXEMPT_REASON_HEADER];
   var statusBySerial = {};
+  var waivedBySerial = {};
   rows.slice(1).forEach(function (row) {
     var serialNo = String(row[serialColumn] == null ? "" : row[serialColumn]).trim();
     if (!serialNo) return;
@@ -1126,21 +1423,122 @@ function _pme_selectIncrementalPmPlans(pmPlans, existingRows) {
     if (statusBySerial[serialNo] === undefined || productionStatus !== "生产") {
       statusBySerial[serialNo] = productionStatus;
     }
+    if (exemptColumn !== undefined && reasonColumn !== undefined) {
+      var reasonText = String(row[reasonColumn] == null ? "" : row[reasonColumn]).trim();
+      if (_pme_isCheckedCheckboxValue(row[exemptColumn]) && reasonText !== "" && reasonText.toUpperCase() !== "NA") {
+        waivedBySerial[serialNo] = true;
+      }
+    }
   });
 
+  var openMonths = _pme_getOpenRollingMonths(asOfDate);
+  var earliestOpenMonth = Array.from(openMonths.all).sort()[0] || "";
   _pme_groupPmEvents(pmPlans || []);
   var affectedEventIds = new Set();
+  var selectedDirectly = new Set();
+
   (pmPlans || []).forEach(function (plan) {
     var serialNo = String(plan && plan.serialNo != null ? plan.serialNo : "").trim();
-    if (!serialNo || statusBySerial[serialNo] !== "生产") {
+    var planYm = _pme_getYearMonth(plan && plan.pmDate);
+    var existingStatus = serialNo ? statusBySerial[serialNo] : undefined;
+    var isAlreadyProd = existingStatus === "生产";
+    var inOpenWindow = Boolean(planYm && openMonths.all.has(planYm));
+    var inRollingWindow = isAlreadyProd && inOpenWindow;
+    plan.rollingRecalcOnly = Boolean(inRollingWindow);
+    plan.rollingRecalcYearMonth = planYm;
+
+    var shouldSelect = false;
+    if (!serialNo) {
+      shouldSelect = true;
+    } else if (existingStatus === undefined) {
+      // 未写入 Master Data 的计划：仅处理未关账滚动窗口及以后月份，跳过已锁定历史月的无效空计划
+      shouldSelect = !earliestOpenMonth || !planYm || planYm >= earliestOpenMonth;
+    } else if (isAlreadyProd) {
+      shouldSelect = inRollingWindow;
+    } else {
+      // 存量非「生产」行（如 未达144）：未豁免则持续跟进；已锁定且已人工豁免的行不再每日重复扫描
+      shouldSelect = inOpenWindow || !waivedBySerial[serialNo];
+    }
+
+    if (shouldSelect) {
+      selectedDirectly.add(serialNo);
       if (plan && plan.eventId) affectedEventIds.add(plan.eventId);
     }
   });
 
   return (pmPlans || []).filter(function (plan) {
     var serialNo = String(plan && plan.serialNo != null ? plan.serialNo : "").trim();
-    return !serialNo || statusBySerial[serialNo] !== "生产" || affectedEventIds.has(plan.eventId);
+    return !serialNo || selectedDirectly.has(serialNo) || (plan && plan.eventId && affectedEventIds.has(plan.eventId));
   });
+}
+
+/**
+ * 方案 C（手工重算）：按指定序列号列表或指定 YearMonth 列表筛选待重算计划。
+ * @param {Array<Object>} pmPlans
+ * @param {{selectedSerials?: Array<string>, recalcYearMonths?: Array<string>}} targetOptions
+ * @returns {Array<Object>}
+ */
+function _pme_selectTargetedPmPlans(pmPlans, targetOptions) {
+  var opts = targetOptions || {};
+  var serialSet = new Set((opts.selectedSerials || []).map(function (s) {
+    return String(s == null ? "" : s).trim();
+  }).filter(Boolean));
+  var monthSet = new Set(_pme_normalizeKpiMonths(opts.recalcYearMonths || []));
+
+  _pme_groupPmEvents(pmPlans || []);
+  var affectedEventIds = new Set();
+  var directlySelected = new Set();
+  (pmPlans || []).forEach(function (plan) {
+    var serialNo = String(plan && plan.serialNo != null ? plan.serialNo : "").trim();
+    var planYm = _pme_getYearMonth(plan && plan.pmDate);
+    var matched = serialSet.size > 0
+      ? serialSet.has(serialNo)
+      : (monthSet.size > 0 && Boolean(planYm) && monthSet.has(planYm));
+    if (matched) {
+      directlySelected.add(serialNo);
+      if (plan && plan.eventId) affectedEventIds.add(plan.eventId);
+    }
+  });
+
+  return (pmPlans || []).filter(function (plan) {
+    var serialNo = String(plan && plan.serialNo != null ? plan.serialNo : "").trim();
+    return directlySelected.has(serialNo) || (plan && plan.eventId && affectedEventIds.has(plan.eventId));
+  });
+}
+
+/**
+ * 判断扩展人工列（P 列及以后，排除自动生成的周次列及默认 NA/false 豁免占位）是否已有人工填写内容。
+ * @param {Array<*>} row
+ * @param {Array<number>} manualColumns
+ * @param {Object<string, number>} headerIndex
+ * @returns {boolean}
+ */
+function _pme_hasManualContent(row, manualColumns, headerIndex) {
+  if (!Array.isArray(row)) return false;
+  var exemptColumn = headerIndex && headerIndex[_pme_ARCHIVE_EXEMPT_HEADER];
+  var reasonColumn = headerIndex && headerIndex[_pme_ARCHIVE_EXEMPT_REASON_HEADER];
+  var headers = Object.keys(headerIndex || {});
+  var weekColumns = new Set();
+  headers.forEach(function (name) {
+    if (_pme_isWeekHeader(name)) weekColumns.add(headerIndex[name]);
+  });
+
+  for (var index = 0; index < (manualColumns || []).length; index++) {
+    var col = manualColumns[index];
+    if (weekColumns.has(col)) continue;
+    var val = row[col];
+    var text = String(val == null ? "" : val).trim();
+    if (col === exemptColumn) {
+      if (_pme_isCheckedCheckboxValue(val)) return true;
+      continue;
+    }
+    if (col === reasonColumn) {
+      if (text !== "" && text.toUpperCase() !== "NA") return true;
+      continue;
+    }
+    if (text !== "") return true;
+  }
+  return false;
 }
 
 /**
@@ -1151,14 +1549,15 @@ function _pme_selectIncrementalPmPlans(pmPlans, existingRows) {
  * @param {number=} targetYear 当前执行年份；仅清理该年份的失效 Master Data 行
  * @param {Array<string>=} unmatchedPlanSerials 当前有效计划中未匹配到 AEM PM 记录的序列号
  * @param {Array<Object>=} exclusionRules 启用的 KPI 排除条件
- * @param {{mode?: string}=} options full 默认执行全量清理；incremental 只清理排除条目并保留其他存量
+ * @param {{mode?: string, cancelledPlans?: {keys: Set<string>, serials: Set<string>}, warnings?: Array<string>}=} options
  * @returns {Array<Array<*>>}
  */
 function _pme_upsertMasterData(existingRows, calculatedRows, pmPlans, targetYear, unmatchedPlanSerials, exclusionRules, options) {
   var current = Array.isArray(existingRows) && existingRows.length > 0
     ? existingRows.map(function (row) { return row.slice(); })
     : [_pme_MASTER_HEADERS.slice()];
-  var incrementalMode = options && options.mode === "incremental";
+  var mode = options && options.mode ? options.mode : "full";
+  var incrementalLikeMode = mode === "incremental" || mode === "targeted";
   var header = current[0] || [];
   _pme_validateMasterDataHeaders(header);
   var width = header.length;
@@ -1182,9 +1581,11 @@ function _pme_upsertMasterData(existingRows, calculatedRows, pmPlans, targetYear
     manualColumns.push(manualColumn);
   }
   var pendingTechnicianRows = {};
+  var cancelledPlans = options && options.cancelledPlans || { keys: new Set(), serials: new Set() };
+  var upsertWarnings = options && Array.isArray(options.warnings) ? options.warnings : null;
 
   if (targetYear != null && Array.isArray(pmPlans)) {
-    var targetYearText = String(targetYear).trim();
+    var targetYearSet = _pme_normalizeTargetYears(targetYear);
     var activePlanKeys = new Set();
     var activePlanKeysBySerial = {};
     var excludedPlanKeys = new Set();
@@ -1208,15 +1609,28 @@ function _pme_upsertMasterData(existingRows, calculatedRows, pmPlans, targetYear
       }
     });
 
-    if (incrementalMode) {
+    if (incrementalLikeMode) {
       var incrementalRows = [current[0]];
       current.slice(1).forEach(function (row) {
         var pmDate = _pme_dateKey(row[pmDateColumn]);
         var workcenter = workcenterColumn === undefined ? "" : row[workcenterColumn];
         var identityKey = _pme_masterDataIdentityKey(pmDate, workcenter);
         var rowSerial = String(row[serialColumn] || "").trim();
-        if (pmDate.slice(0, 4) === targetYearText &&
+        var inTargetYear = !targetYearSet || (/^\d{4}-/.test(pmDate) && targetYearSet.has(pmDate.slice(0, 4)));
+        if (inTargetYear &&
             (excludedPlanKeys.has(identityKey) || excludedPlanSerials.has(rowSerial))) return;
+
+        // 增量模式下同步清理 PM Data 中已改为「取消」的残留行；若已有人工填写则保留并告警。
+        if (mode === "incremental" && inTargetYear &&
+            !activePlanKeys.has(identityKey) &&
+            (cancelledPlans.keys.has(identityKey) || cancelledPlans.serials.has(rowSerial))) {
+          if (!_pme_hasManualContent(row, manualColumns, masterHeaderIndex)) {
+            return;
+          }
+          if (upsertWarnings) {
+            upsertWarnings.push("PM计划已取消但存在人工填写内容，保留原行待确认: " + rowSerial);
+          }
+        }
         incrementalRows.push(row);
       });
       current = incrementalRows;
@@ -1225,7 +1639,7 @@ function _pme_upsertMasterData(existingRows, calculatedRows, pmPlans, targetYear
       var rowIndexByIdentity = {};
       current.slice(1).forEach(function (row) {
         var pmDate = _pme_dateKey(row[pmDateColumn]);
-        if (pmDate.slice(0, 4) !== targetYearText) {
+        if (targetYearSet && (!/^\d{4}-/.test(pmDate) || !targetYearSet.has(pmDate.slice(0, 4)))) {
           retainedRows.push(row);
           return;
         }
@@ -1396,14 +1810,23 @@ function _pme_applyArchiveFieldValues(targetRow, existingRow, headerIndex, isNew
     return targetRow;
   }
 
+  var oldExempt = existingRow && existingRow[exemptColumn];
+  var oldReason = existingRow && existingRow[reasonColumn];
+  var oldReasonText = String(oldReason == null ? "" : oldReason).trim();
+  var hasManualWaiver = _pme_isCheckedCheckboxValue(oldExempt) && oldReasonText !== "" && oldReasonText.toUpperCase() !== "NA";
+
   var productionStatus = String(targetRow[statusColumn] == null ? "" : targetRow[statusColumn]).trim();
   if (productionStatus === "生产") {
-    targetRow[exemptColumn] = "NA";
-    targetRow[reasonColumn] = "NA";
+    // 滚动重算时若原行已有人工豁免记录，保留不覆写
+    if (hasManualWaiver) {
+      targetRow[exemptColumn] = oldExempt;
+      targetRow[reasonColumn] = oldReason;
+    } else {
+      targetRow[exemptColumn] = "NA";
+      targetRow[reasonColumn] = "NA";
+    }
   } else if (productionStatus === "未达144") {
-    var oldExempt = existingRow && existingRow[exemptColumn];
-    var oldReason = existingRow && existingRow[reasonColumn];
-    if (_pme_isCheckedCheckboxValue(oldExempt) && String(oldReason == null ? "" : oldReason).trim()) {
+    if (hasManualWaiver) {
       targetRow[exemptColumn] = oldExempt;
       targetRow[reasonColumn] = oldReason;
     } else {
@@ -1458,6 +1881,54 @@ function _pme_mergeMasterDataRow(calculatedRow, existingRow, width) {
     merged.push(existingRow && existingRow[column] !== undefined ? existingRow[column] : "");
   }
   return merged;
+}
+
+/**
+ * 识别重算前后「绩效状态（好/Good <-> 差/Bad）」发生翻转的记录。
+ * @param {Array<Array<*>>} existingRows 含表头
+ * @param {Array<Array<*>>} mergedRows 含表头
+ * @returns {Array<{serialNo: string, from: string, to: string, targetRow: number}>}
+ */
+function _pme_detectPerformanceFlips(existingRows, mergedRows) {
+  var oldStatusBySerial = {};
+  (existingRows || []).slice(1).forEach(function (row) {
+    var serialNo = String(row && row[0] != null ? row[0] : "").trim();
+    var perf = String(row && row[14] != null ? row[14] : "").trim();
+    if (serialNo && (perf === "好/Good" || perf === "差/Bad")) {
+      oldStatusBySerial[serialNo] = perf;
+    }
+  });
+
+  var flips = [];
+  (mergedRows || []).slice(1).forEach(function (row, index) {
+    var serialNo = String(row && row[0] != null ? row[0] : "").trim();
+    var nextPerf = String(row && row[14] != null ? row[14] : "").trim();
+    var prevPerf = oldStatusBySerial[serialNo];
+    if (prevPerf && (nextPerf === "好/Good" || nextPerf === "差/Bad") && prevPerf !== nextPerf) {
+      flips.push({
+        serialNo: serialNo,
+        from: prevPerf,
+        to: nextPerf,
+        targetRow: index + 2,
+      });
+    }
+  });
+  return flips;
+}
+
+/**
+ * 对发生绩效状态翻转的 O 列单元格标色提示。
+ * @param {Object} sheet
+ * @param {Array<{serialNo: string, from: string, to: string, targetRow: number}>} flips
+ */
+function _pme_highlightPerformanceFlips(sheet, flips) {
+  if (!sheet || !_pme_CONFIG.highlightFlippedStatus || !Array.isArray(flips) || flips.length === 0) return;
+  var color = _pme_CONFIG.flipHighlightColor || "#FFF2CC";
+  flips.forEach(function (flip) {
+    if (flip && flip.targetRow >= 2 && typeof sheet.getRange === "function") {
+      sheet.getRange(flip.targetRow, 15).setBackground(color);
+    }
+  });
 }
 
 /**
@@ -1520,7 +1991,7 @@ function _pme_readSheetRowsByHeaders(sheet, requiredHeaders, sourceName) {
   return rows;
 }
 
-function _pme_filterAemRowsBySourceRange(rows, headerIndex, source) {
+function _pme_filterAemRowsBySourceRange(rows, headerIndex, source, maxDateByMonth, rowCountByDate) {
   if (!Array.isArray(rows) || rows.length === 0) {
     throw new Error("AEM " + String(source && source.label || "来源") + " SourceData 为空");
   }
@@ -1533,6 +2004,15 @@ function _pme_filterAemRowsBySourceRange(rows, headerIndex, source) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return false;
     if (start && dateKey < start) return false;
     if (end && dateKey > end) return false;
+    if (maxDateByMonth) {
+      var ym = dateKey.slice(0, 4) + dateKey.slice(5, 7);
+      if (!maxDateByMonth[ym] || dateKey > maxDateByMonth[ym]) {
+        maxDateByMonth[ym] = dateKey;
+      }
+    }
+    if (rowCountByDate) {
+      rowCountByDate[dateKey] = (rowCountByDate[dateKey] || 0) + 1;
+    }
     return true;
   });
 
@@ -1591,18 +2071,45 @@ function _pme_loadTfTypeMap(mainSpreadsheet) {
   return result;
 }
 
-function _pme_readAemSources(eligibleWorkcenters, asOfDate) {
-  var sources = _pme_resolveAemSources(asOfDate);
-  _pme_validateSourceCoverage(sources);
+function _pme_readAemSources(eligibleWorkcenters, asOfDate, readOptions) {
+  var opts = readOptions || {};
+  var allResolvedSources = _pme_resolveAemSources(asOfDate);
+  _pme_validateSourceCoverage(allResolvedSources);
+  var lookbackDays = Math.max(0, Number(_pme_CONFIG.aemSourceLookbackDays || 0));
+  var minRequiredDate = opts.minRequiredDate ? _pme_dateKey(opts.minRequiredDate) : "";
+  var sources = allResolvedSources.filter(function (source) {
+    if (!minRequiredDate) return true;
+    if (!source || !source.end) return true;
+    return _pme_dateKey(source.end) >= minRequiredDate;
+  });
+
   var allRows = [];
   var sourceHeaders = null;
   var coverage = [];
+  var maxDateByMonth = {};
+  var currentMonthRowCountByDate = null;
   var requiredHeaders = [
     "ProdDate", "Workcenter", "Shift", "Prod_Hours", "NetRuntime",
     "PlantAvailableTime", "PM", "process", "WorkcenterGroup", "CO",
   ];
 
   sources.forEach(function (source) {
+    // 按单个来源日期范围计算该来源实际涉及的机台集合，避免把近期机台带入早期季度表占用内存
+    var sourceWorkcenters = eligibleWorkcenters;
+    if (Array.isArray(opts.pmPlans) && opts.pmPlans.length > 0 && lookbackDays > 0 && source.end) {
+      var sourceEndKey = _pme_dateKey(source.end);
+      var scoped = new Set();
+      opts.pmPlans.forEach(function (plan) {
+        var earliestNeeded = _pme_shiftDateKey(plan && plan.pmDate, -lookbackDays);
+        if (!earliestNeeded || earliestNeeded <= sourceEndKey) {
+          var wc = _pme_normalizeWorkcenter(plan && plan.workcenter);
+          if (wc) scoped.add(wc);
+        }
+      });
+      if (scoped.size === 0) return;
+      sourceWorkcenters = scoped;
+    }
+
     var spreadsheet = SpreadsheetApp.openById(source.id);
     var sheet = spreadsheet.getSheetByName(_pme_CONFIG.sourceSheetName);
     if (!sheet) throw new Error("AEM 来源缺少 SourceData: " + source.label);
@@ -1610,8 +2117,13 @@ function _pme_readAemSources(eligibleWorkcenters, asOfDate) {
     if (rows.length === 0) throw new Error("AEM " + source.label + " SourceData 为空");
 
     var headerIndex = _pme_requireHeaders(rows[0], requiredHeaders, "AEM " + source.label + " SourceData");
-    var sourceRows = _pme_filterAemRowsBySourceRange(rows, headerIndex, source);
-    sourceRows = _pme_filterAemRowsByWorkcenters(sourceRows, headerIndex, eligibleWorkcenters);
+    var countByDate = null;
+    if (source.dynamicStart === "currentMonthStart") {
+      currentMonthRowCountByDate = {};
+      countByDate = currentMonthRowCountByDate;
+    }
+    var sourceRows = _pme_filterAemRowsBySourceRange(rows, headerIndex, source, maxDateByMonth, countByDate);
+    sourceRows = _pme_filterAemRowsByWorkcenters(sourceRows, headerIndex, sourceWorkcenters);
     coverage.push({
       start: _pme_dateKey(source.start || ""),
       end: _pme_dateKey(source.end || ""),
@@ -1631,12 +2143,16 @@ function _pme_readAemSources(eligibleWorkcenters, asOfDate) {
     rows: allRows,
     headerIndex: _pme_headerIndex(sourceHeaders || []),
     coverage: coverage,
+    maxDateByMonth: maxDateByMonth,
+    currentMonthRowCountByDate: currentMonthRowCountByDate,
+    readSourceCount: coverage.length,
+    totalSourceCount: allResolvedSources.length,
   };
 }
 
 /**
  * 读取 PME 计算所需的全部来源。
- * @returns {{pmPlans: Array<Object>, aemRows: Array<Array<*>>, aemHeaderIndex: Object, exclusionRules: Array<Object>, tfTypeMap: Object}}
+ * @returns {Object}
  */
 function _pme_buildEligibleWorkcenters(pmPlans) {
   var workcenters = new Set();
@@ -1649,6 +2165,7 @@ function _pme_buildEligibleWorkcenters(pmPlans) {
 
 function _pme_loadSourceData(targetYear, asOfDate, options) {
   var loadOptions = options || {};
+  var resolvedAsOfDate = _pme_dateKey(asOfDate || _pme_getTodayDateKey());
   var mainSpreadsheet = SpreadsheetApp.openById(_pme_CONFIG.mainSpreadsheetId);
   var pmSheet = mainSpreadsheet.getSheetByName(_pme_CONFIG.pmSheetName);
   var pmRows = _pme_readSheetRows(pmSheet);
@@ -1658,40 +2175,108 @@ function _pme_loadSourceData(targetYear, asOfDate, options) {
     "PM Data",
   );
   var groupedPmPlans = _pme_groupPmEvents(
-    _pme_selectPmPlans(pmRows, pmHeaderIndex, targetYear, asOfDate),
+    _pme_selectPmPlans(pmRows, pmHeaderIndex, targetYear, resolvedAsOfDate),
   );
   var allPmPlans = groupedPmPlans.plans;
-  var pmPlans = loadOptions.mode === "incremental"
-    ? _pme_selectIncrementalPmPlans(allPmPlans, loadOptions.existingRows)
-    : allPmPlans;
+  var cancelledPlans = _pme_selectCancelledPmPlans(pmRows, pmHeaderIndex, targetYear, allPmPlans);
   var exclusionRules = _pme_loadExclusionRules(mainSpreadsheet);
   var tfTypeMap = _pme_loadTfTypeMap(mainSpreadsheet);
+
+  var pmPlans;
+  if (loadOptions.mode === "incremental") {
+    pmPlans = _pme_selectIncrementalPmPlans(allPmPlans, loadOptions.existingRows, resolvedAsOfDate);
+  } else if (loadOptions.mode === "targeted") {
+    pmPlans = _pme_selectTargetedPmPlans(allPmPlans, loadOptions);
+  } else {
+    pmPlans = allPmPlans;
+  }
+
+  // 在读取 AEM 前先过滤已被排除的计划，减少无效机台和历史工作簿读取
+  if (loadOptions.mode === "incremental" || loadOptions.mode === "targeted") {
+    pmPlans = pmPlans.filter(function (plan) {
+      return !_pme_isMasterDataExcluded(plan, exclusionRules);
+    });
+  }
+  var loadWarnings = [];
 
   if (pmPlans.length === 0) {
     return {
       pmPlans: pmPlans,
       allPmPlans: allPmPlans,
+      cancelledPlans: cancelledPlans,
       pmEvents: groupedPmPlans.events,
       aemRows: [],
       aemHeaderIndex: {},
       aemCoverage: [],
       exclusionRules: exclusionRules,
       tfTypeMap: tfTypeMap,
+      asOfDate: resolvedAsOfDate,
+      loadWarnings: loadWarnings,
+      completenessCheck: { ok: true, checkedDays: 0, baseline: 0, threshold: 0, incompleteDays: [] },
+      readSourceCount: 0,
+      totalSourceCount: 0,
     };
   }
 
+  var readOptions = null;
+  var lookbackDays = Math.max(0, Number(_pme_CONFIG.aemSourceLookbackDays || 0));
+  if ((loadOptions.mode === "incremental" || loadOptions.mode === "targeted") && lookbackDays > 0) {
+    var minPmDate = "";
+    pmPlans.forEach(function (plan) {
+      var d = _pme_dateKey(plan && plan.pmDate);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d) && (!minPmDate || d < minPmDate)) {
+        minPmDate = d;
+      }
+    });
+    if (minPmDate) {
+      readOptions = {
+        minRequiredDate: _pme_shiftDateKey(minPmDate, -lookbackDays),
+        pmPlans: pmPlans,
+      };
+    }
+  }
+
   var eligibleWorkcenters = _pme_buildEligibleWorkcenters(pmPlans);
-  var aem = _pme_readAemSources(eligibleWorkcenters, asOfDate);
+  var aem = _pme_readAemSources(eligibleWorkcenters, resolvedAsOfDate, readOptions);
+  var completenessCheck = _pme_checkCurrentMonthCompleteness(aem.currentMonthRowCountByDate, resolvedAsOfDate);
+
+  // 月初月结防呆：若处于关账锁定日前（如 1–5 日），但上月归档尚未切入季度表，跳过所有已达生产记录的滚动重算，避免误降级
+  if (loadOptions.mode === "incremental") {
+    var openMonths = _pme_getOpenRollingMonths(resolvedAsOfDate);
+    if (openMonths.includesPreviousMonth &&
+        !_pme_hasPreviousMonthArchiveData(aem.rows, aem.headerIndex, openMonths.previousMonthEnd, aem.maxDateByMonth)) {
+      var skippedRollingCount = 0;
+      pmPlans = pmPlans.filter(function (plan) {
+        if (plan.rollingRecalcOnly) {
+          skippedRollingCount++;
+          return false;
+        }
+        return true;
+      });
+      if (skippedRollingCount > 0) {
+        loadWarnings.push(
+          "上月(" + openMonths.previousCalendarMonth + ")归档数据尚未完整切入，已暂缓 " +
+            skippedRollingCount + " 条已达生产记录的滚动重算",
+        );
+      }
+    }
+  }
 
   return {
     pmPlans: pmPlans,
     allPmPlans: allPmPlans,
+    cancelledPlans: cancelledPlans,
     pmEvents: groupedPmPlans.events,
     aemRows: aem.rows,
     aemHeaderIndex: aem.headerIndex,
     aemCoverage: aem.coverage,
     exclusionRules: exclusionRules,
     tfTypeMap: tfTypeMap,
+    asOfDate: resolvedAsOfDate,
+    loadWarnings: loadWarnings,
+    completenessCheck: completenessCheck,
+    readSourceCount: aem.readSourceCount,
+    totalSourceCount: aem.totalSourceCount,
   };
 }
 
@@ -1717,8 +2302,57 @@ function _pme_writeMasterDataRows(sheet, rows) {
   }
 }
 
+function _pme_cellValuesEqual(left, right) {
+  var leftEmpty = left === null || left === undefined || left === "";
+  var rightEmpty = right === null || right === undefined || right === "";
+  if (leftEmpty && rightEmpty) return true;
+  if (leftEmpty || rightEmpty) return false;
+
+  if (typeof left === "boolean" || typeof right === "boolean") {
+    return left === right;
+  }
+
+  var leftIsDate = left instanceof Date || Object.prototype.toString.call(left) === "[object Date]";
+  var rightIsDate = right instanceof Date || Object.prototype.toString.call(right) === "[object Date]";
+  if (leftIsDate || rightIsDate) {
+    var leftDate = _pme_dateKey(left);
+    var rightDate = _pme_dateKey(right);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(leftDate) && /^\d{4}-\d{2}-\d{2}$/.test(rightDate)) {
+      return leftDate === rightDate;
+    }
+    return String(left) === String(right);
+  }
+
+  var leftIsNum = typeof left === "number" && Number.isFinite(left);
+  var rightIsNum = typeof right === "number" && Number.isFinite(right);
+  if (leftIsNum && rightIsNum) {
+    return Math.abs(left - right) <= 1e-9;
+  }
+  if (leftIsNum && typeof right === "string") {
+    var rightTrim = right.trim();
+    if (/^-?\d+(?:\.\d+)?$/.test(rightTrim) && !/^-?0\d/.test(rightTrim)) {
+      return Math.abs(left - Number(rightTrim)) <= 1e-9;
+    }
+  }
+  if (rightIsNum && typeof left === "string") {
+    var leftTrim = left.trim();
+    if (/^-?\d+(?:\.\d+)?$/.test(leftTrim) && !/^-?0\d/.test(leftTrim)) {
+      return Math.abs(Number(leftTrim) - right) <= 1e-9;
+    }
+  }
+
+  return left === right;
+}
+
 function _pme_valuesEqual(left, right) {
-  return JSON.stringify(left) === JSON.stringify(right);
+  if (Array.isArray(left) && Array.isArray(right)) {
+    if (left.length !== right.length) return false;
+    for (var i = 0; i < left.length; i++) {
+      if (!_pme_cellValuesEqual(left[i], right[i])) return false;
+    }
+    return true;
+  }
+  return _pme_cellValuesEqual(left, right);
 }
 
 function _pme_rowToWidth(row, width) {
@@ -1902,7 +2536,7 @@ function _pme_syncArchiveCheckboxValidation(sheet, rows, startRow, headerIndex) 
 }
 
 /**
- * 增量写入 Master Data：删除排除行，按行身份写入所有 PME 与人工字段。
+ * 增量写入 Master Data：删除排除/取消行，按行身份写入所有 PME 与人工字段。
  * @param {Object} sheet
  * @param {Array<Array<*>>} existingRows
  * @param {Array<Array<*>>} mergedRows
@@ -1981,28 +2615,67 @@ function _pme_buildExcludedSerials(pmPlans, exclusionRules) {
   return excluded;
 }
 
-function _pme_generateCurrentMonths() {
-  var now = new Date();
-  var year = now.getFullYear();
-  var currentMonth = now.getMonth() + 1;
+function _pme_generateCurrentMonths(targetYear, asOfDate) {
+  var refKey = _pme_dateKey(asOfDate || _pme_getTodayDateKey());
+  var match = refKey.match(/^(\d{4})-(\d{2})-\d{2}$/);
+  var currentYear = match ? Number(match[1]) : new Date().getFullYear();
+  var currentMonth = match ? Number(match[2]) : (new Date().getMonth() + 1);
+  var year = targetYear || currentYear;
+  var endMonth = year < currentYear ? 12 : year > currentYear ? 0 : currentMonth;
   var months = [];
-  for (var month = 1; month <= currentMonth; month++) {
+  for (var month = 1; month <= endMonth; month++) {
     months.push(String(year) + String(month).padStart(2, "0"));
   }
   return months;
 }
 
-function _pme_getExecutionMonths(event) {
+function _pme_getExecutionMonths(event, targetYear, asOfDate) {
   if (event && Array.isArray(event.months) && event.months.length > 0) {
     return _pme_normalizeKpiMonths(event.months);
   }
-  return _pme_generateCurrentMonths();
+  var extra = [];
+  if (event && Array.isArray(event.recalcYearMonths)) extra = extra.concat(event.recalcYearMonths);
+  if (event && Array.isArray(event.extraKpiMonths)) extra = extra.concat(event.extraKpiMonths);
+  var normalizedExtra = _pme_normalizeKpiMonths(extra);
+
+  var years = new Set();
+  if (normalizedExtra.length > 0) {
+    normalizedExtra.forEach(function (ym) {
+      years.add(Number(ym.slice(0, 4)));
+    });
+  } else {
+    var targetYearSet = _pme_normalizeTargetYears(targetYear);
+    if (targetYearSet) {
+      targetYearSet.forEach(function (y) { years.add(Number(y)); });
+    } else {
+      var refKey = _pme_dateKey(asOfDate || _pme_getTodayDateKey());
+      years.add(/^\d{4}-/.test(refKey) ? Number(refKey.slice(0, 4)) : new Date().getFullYear());
+    }
+  }
+
+  // 确保涉及的每个年份都包含完整 01..当月 列表，防止 KPI Summary 的 YTD 列被单月覆写
+  var combined = [];
+  years.forEach(function (y) {
+    combined = combined.concat(_pme_generateCurrentMonths(y, asOfDate));
+  });
+  combined = combined.concat(normalizedExtra);
+  return _pme_normalizeKpiMonths(combined);
 }
 
 function _pme_getExecutionYear(event) {
   var requestedYear = event && event.targetYear;
+  if (Array.isArray(requestedYear)) {
+    var valid = requestedYear.map(function (y) { return Number(y); }).filter(function (y) {
+      return /^\d{4}$/.test(String(y));
+    });
+    if (valid.length > 0) return valid;
+  }
   if (/^\d{4}$/.test(String(requestedYear == null ? "" : requestedYear).trim())) {
     return Number(requestedYear);
+  }
+  if (event && event.asOfDate) {
+    var asOfKey = _pme_dateKey(event.asOfDate);
+    if (/^\d{4}-/.test(asOfKey)) return Number(asOfKey.slice(0, 4));
   }
   return new Date().getFullYear();
 }
@@ -2028,19 +2701,32 @@ function _pme_formatExecutionDuration(durationMs) {
   return "执行时长: " + milliseconds + " ms (" + (milliseconds / 1000).toFixed(2) + " s)";
 }
 
+function _pme_formatFlipsSummary(flips) {
+  if (!Array.isArray(flips) || flips.length === 0) return "";
+  var items = flips.map(function (f) {
+    return f.serialNo + "(" + f.from + "→" + f.to + ")";
+  });
+  return "状态翻转 " + flips.length + " 条[" + items.join(", ") + "]；";
+}
+
 /**
  * PME 统一执行器。
- * @param {{triggerType?: string, targetYear?: number, months?: Array<string>}=} event
- * @param {string} mode full 或 incremental
- * @returns {{trigger: string, planCount: number, calculatedCount: number, warningCount: number, months: Array<string>}}
+ * @param {{triggerType?: string, targetYear?: number, months?: Array<string>, asOfDate?: string, dryRun?: boolean, selectedSerials?: Array<string>, recalcYearMonths?: Array<string>, functionName?: string}=} event
+ * @param {string} mode full、incremental 或 targeted
+ * @returns {Object}
  */
 function _pme_runCalculation(event, mode) {
   var trigger = _pme_normalizeTriggerLabel(event && event.triggerType ? String(event.triggerType) : "manual");
   var startedAt = new Date().getTime();
-  var executionMode = mode === "incremental" ? "incremental" : "full";
-  var functionName = executionMode === "incremental"
-    ? "executePMEIncrementalCalculation"
-    : "executePMECalculation";
+  var executionMode = mode === "incremental" ? "incremental" : mode === "targeted" ? "targeted" : "full";
+  var dryRun = Boolean((event && event.dryRun !== undefined) ? event.dryRun : _pme_CONFIG.dryRun);
+  var functionName = (event && event.functionName) ||
+    (executionMode === "incremental"
+      ? "executePMEIncrementalCalculation"
+      : executionMode === "targeted"
+        ? "executePMETargetedRecalculation"
+        : "executePMECalculation");
+  var modeLabel = executionMode === "incremental" ? "增量" : executionMode === "targeted" ? "定向重算" : "全量";
   var executionLock = LockService.getScriptLock();
   if (!executionLock.tryLock(30000)) {
     var lockError = new Error("无法取得 PME Master Data 共享锁；归档或其他 PME 计算正在运行");
@@ -2049,6 +2735,7 @@ function _pme_runCalculation(event, mode) {
   }
   try {
     var targetYear = _pme_getExecutionYear(event);
+    var asOfDate = event && event.asOfDate ? _pme_dateKey(event.asOfDate) : undefined;
     var mainSpreadsheet = SpreadsheetApp.openById(_pme_CONFIG.mainSpreadsheetId);
     var masterDataSheet = mainSpreadsheet.getSheetByName(_pme_CONFIG.masterDataSheetName);
     var kpiSummarySheet = mainSpreadsheet.getSheetByName(_pme_CONFIG.kpiSummarySheetName);
@@ -2056,11 +2743,55 @@ function _pme_runCalculation(event, mode) {
     if (!kpiSummarySheet) throw new Error("KPI Summary Sheet 不存在");
 
     var existingRows = _pme_readSheetRows(masterDataSheet);
-    var source = _pme_loadSourceData(targetYear, undefined, {
+    var source = _pme_loadSourceData(targetYear, asOfDate, {
       mode: executionMode,
       existingRows: existingRows,
+      selectedSerials: event && event.selectedSerials,
+      recalcYearMonths: event && event.recalcYearMonths,
     });
+
+    // 当前月 AEM 逐日完整性熔断：防同步残缺导致误清空未达144记录或产生假翻转
+    var completeness = source && source.completenessCheck;
+    if (completeness && !completeness.ok && !(event && event.ignoreCompletenessCheck)) {
+      var openSet = _pme_getOpenRollingMonths(source.asOfDate).all;
+      var affectsCurrentMonth = executionMode !== "targeted" || (source.pmPlans || []).some(function (plan) {
+        var ym = _pme_getYearMonth(plan && plan.pmDate);
+        return ym && openSet.has(ym);
+      });
+      if (affectsCurrentMonth) {
+        var badDesc = completeness.incompleteDays.map(function (d) {
+          return d.date + "(" + d.count + "行)";
+        }).join(", ");
+        var abortMessage = "AEM 当前月 SourceData 存在日期残缺（基准约 " + completeness.baseline +
+          " 行/日，阈值 " + completeness.threshold + " 行/日）：" + badDesc +
+          "；疑似同步未完成，已中止本次写入以防误覆盖";
+        _pme_writeExecutionLog(
+          dryRun ? "试跑告警" : "告警",
+          (dryRun ? "[DRY_RUN] " : "") + "模式 " + modeLabel + "；" + abortMessage + "；" +
+            _pme_formatExecutionDuration(new Date().getTime() - startedAt),
+          trigger,
+          functionName,
+        );
+        return {
+          aborted: true,
+          abortReason: "incomplete_current_month_aem",
+          abortMessage: abortMessage,
+          dryRun: dryRun,
+          trigger: trigger,
+          planCount: source.pmPlans.length,
+          calculatedCount: 0,
+          warningCount: 1,
+          warnings: [abortMessage],
+          incompleteDays: completeness.incompleteDays,
+          deferredSerials: [],
+          flips: [],
+          writeStats: { deletedCount: 0, updatedCount: 0, addedCount: 0 },
+        };
+      }
+    }
+
     var calculatedRows = _pme_calculateMasterRows(source);
+    var upsertWarnings = (calculatedRows.warnings || []).slice();
     var mergedRows = _pme_upsertMasterData(
       existingRows,
       calculatedRows,
@@ -2068,17 +2799,64 @@ function _pme_runCalculation(event, mode) {
       targetYear,
       calculatedRows.unmatchedPlanSerials,
       source.exclusionRules,
-      { mode: executionMode },
+      {
+        mode: executionMode,
+        cancelledPlans: source.cancelledPlans,
+        warnings: upsertWarnings,
+      },
     );
     mergedRows = _pme_populateWeekColumn(mergedRows);
-    var months = _pme_getExecutionMonths(event);
+    var months = _pme_getExecutionMonths(event, targetYear, asOfDate);
     var excludedSerials = _pme_buildExcludedSerials(source.allPmPlans || source.pmPlans, source.exclusionRules);
+    var flips = _pme_detectPerformanceFlips(existingRows, mergedRows);
+    var writePlan = _pme_buildIncrementalMasterDataWritePlan(existingRows, mergedRows);
+    var masterDataHeaderChanged = !_pme_valuesEqual(existingRows[0] || [], mergedRows[0] || []);
+
+    var flipSummary = _pme_formatFlipsSummary(flips);
+    var deferSummary = (calculatedRows.deferredSerials && calculatedRows.deferredSerials.length > 0)
+      ? "零产出暂缓 " + calculatedRows.deferredSerials.length + " 条[" + calculatedRows.deferredSerials.join(", ") + "]；"
+      : "";
+
+    if (dryRun) {
+      var dryResult = {
+        dryRun: true,
+        trigger: trigger,
+        planCount: source.pmPlans.length,
+        calculatedCount: calculatedRows.length,
+        warningCount: upsertWarnings.length,
+        warnings: upsertWarnings,
+        deferredSerials: calculatedRows.deferredSerials || [],
+        flips: flips,
+        plannedChanges: {
+          addedCount: writePlan.addedCount,
+          updatedCount: writePlan.updatedCount,
+          deletedCount: writePlan.deletedCount,
+        },
+        months: months,
+      };
+      var sourceStatText = source.totalSourceCount
+        ? "读取 AEM 来源 " + source.readSourceCount + "/" + source.totalSourceCount + " 个(" +
+          Math.max(0, (source.aemRows || []).length - 1) + "行)；"
+        : "";
+      _pme_writeExecutionLog(
+        "试跑成功",
+        "[DRY_RUN] 模式 " + modeLabel + "；未写入表格；计划 " + dryResult.planCount +
+          " 条，计算 " + dryResult.calculatedCount + " 条，告警 " + dryResult.warningCount + " 条；" +
+          sourceStatText +
+          "拟新增 " + writePlan.addedCount + " 条，拟更新 " + writePlan.updatedCount +
+          " 条，拟删除 " + writePlan.deletedCount + " 条；" +
+          flipSummary + deferSummary +
+          _pme_formatExecutionDuration(new Date().getTime() - startedAt),
+        trigger,
+        functionName,
+      );
+      return dryResult;
+    }
 
     var writeStats = { deletedCount: 0, updatedCount: 0, addedCount: 0 };
-    if (executionMode === "incremental") {
-      var writePlan = _pme_buildIncrementalMasterDataWritePlan(existingRows, mergedRows);
-      var masterDataHeaderChanged = !_pme_valuesEqual(existingRows[0] || [], mergedRows[0] || []);
-      if (writePlan.deletedCount === 0 && writePlan.updatedCount === 0 &&
+    if (executionMode === "incremental" || executionMode === "targeted") {
+      if (executionMode === "incremental" &&
+          writePlan.deletedCount === 0 && writePlan.updatedCount === 0 &&
           writePlan.addedCount === 0 && !masterDataHeaderChanged) {
         _pme_syncArchiveCheckboxValidation(
           masterDataSheet,
@@ -2090,14 +2868,19 @@ function _pme_runCalculation(event, mode) {
           trigger: trigger,
           planCount: source.pmPlans.length,
           calculatedCount: calculatedRows.length,
-          warningCount: (calculatedRows.warnings || []).length,
+          warningCount: upsertWarnings.length,
+          warnings: upsertWarnings,
+          deferredSerials: calculatedRows.deferredSerials || [],
+          flips: flips,
+          writeStats: writeStats,
           months: months,
         };
         _pme_writeExecutionLog(
           "成功",
-          "模式 增量；无待写入变化，跳过 AEM 后续写入；候选计划 " + source.pmPlans.length +
+          "模式 " + modeLabel + "；无待写入变化，跳过后续写入；候选计划 " + source.pmPlans.length +
             " 条，跳过计划 " + Math.max(0, source.allPmPlans.length - source.pmPlans.length) +
             " 条，AEM读取 " + Math.max(0, (source.aemRows || []).length - 1) + " 行；" +
+            deferSummary +
             _pme_formatExecutionDuration(new Date().getTime() - startedAt),
           trigger,
           functionName,
@@ -2108,6 +2891,9 @@ function _pme_runCalculation(event, mode) {
     } else {
       _pme_writeMasterDataRows(masterDataSheet, mergedRows);
     }
+
+    _pme_highlightPerformanceFlips(masterDataSheet, flips);
+
     var summary = _pme_calculateKpiSummary(
       mergedRows.slice(1),
       months,
@@ -2122,19 +2908,23 @@ function _pme_runCalculation(event, mode) {
       trigger: trigger,
       planCount: source.pmPlans.length,
       calculatedCount: calculatedRows.length,
-      warningCount: (calculatedRows.warnings || []).length,
+      warningCount: upsertWarnings.length,
+      warnings: upsertWarnings,
+      deferredSerials: calculatedRows.deferredSerials || [],
+      flips: flips,
+      writeStats: writeStats,
       months: months,
     };
-    var writeDetail = executionMode === "incremental"
+    var writeDetail = (executionMode === "incremental" || executionMode === "targeted")
       ? "新增 " + writeStats.addedCount + " 条，更新 " + writeStats.updatedCount + " 条，删除 " + writeStats.deletedCount + " 条；"
       : "Master Data 全量写回；";
     _pme_writeExecutionLog(
       "成功",
-      "模式 " + (executionMode === "incremental" ? "增量" : "全量") + "；计划 " + result.planCount +
+      "模式 " + modeLabel + "；计划 " + result.planCount +
         " 条，计算 " + result.calculatedCount + " 条，告警 " + result.warningCount + " 条；" +
         "跳过 " + Math.max(0, (source.allPmPlans || source.pmPlans).length - source.pmPlans.length) +
         " 条，AEM读取 " + Math.max(0, (source.aemRows || []).length - 1) + " 行，" +
-        writeDetail +
+        writeDetail + flipSummary + deferSummary +
         _pme_formatExecutionDuration(new Date().getTime() - startedAt),
       trigger,
       functionName,
@@ -2162,9 +2952,193 @@ function executePMECalculation(event) {
 }
 
 /**
- * PME 增量入口：日常只更新新增、未达144或未匹配到保养记录的计划。
+ * PME 增量入口：日常定时运行，更新新增、未达144、未匹配记录，并对未关账月份已达生产记录滚动重算。
  * @param {{triggerType?: string}=} event
  */
 function executePMEIncrementalCalculation(event) {
   return _pme_runCalculation(event, "incremental");
+}
+
+/**
+ * PME 增量试跑入口（只算不写）：用于上线前在日志中核对拟变更记录，不会修改任何单元格。
+ * @param {{triggerType?: string, asOfDate?: string}=} event
+ */
+function executePMEIncrementalDryRun(event) {
+  var opts = {};
+  if (event && typeof event === "object") {
+    Object.keys(event).forEach(function (k) { opts[k] = event[k]; });
+  }
+  opts.dryRun = true;
+  opts.functionName = "executePMEIncrementalDryRun";
+  return _pme_runCalculation(opts, "incremental");
+}
+
+function _pme_formatManualRecalcAlert(title, res) {
+  if (res && res.aborted) {
+    return "已中止重算（未写入表格）：\n" + String(res.abortMessage || res.abortReason || "数据源校验未通过");
+  }
+  var counts = res && res.dryRun ? res.plannedChanges : res && res.writeStats;
+  var prefix = res && res.dryRun ? "[试跑模式，未写入] " : "";
+  var msg = prefix + title + "：\n" +
+    "- 匹配计划：" + (res ? res.planCount : 0) + " 条\n" +
+    "- " + (res && res.dryRun ? "拟更新行数" : "更新行数") + "：" + (counts ? counts.updatedCount : 0) + " 条\n" +
+    "- 状态翻转：" + (res && res.flips ? res.flips.length : 0) + " 条";
+  if (res && res.flips && res.flips.length > 0) {
+    msg += "\n" + res.flips.map(function (f) { return "  · " + f.serialNo + ": " + f.from + " → " + f.to; }).join("\n");
+  }
+  if (res && res.deferredSerials && res.deferredSerials.length > 0) {
+    msg += "\n- 零产出暂缓：" + res.deferredSerials.join(", ");
+  }
+  return msg;
+}
+
+/**
+ * 方案 C 手工兜底入口 1：按输入的序列号（支持单个或多个，逗号/空格/换行分隔）精准重算 PME，
+ * 保护人工列并同步 KPI Summary。适用于独立脚本（ScheduledTask）的「专项菜单」调用。
+ */
+function executePMERecalculateSerials() {
+  var ui = SpreadsheetApp.getUi();
+  var prompt = ui.prompt(
+    "按序列号重算 PME",
+    "请输入要重算的序列号/ Serial No.（多个用逗号、空格或换行分隔，例如 2026-10-29T1GR0313）：",
+    ui.ButtonSet.OK_CANCEL,
+  );
+  if (prompt.getSelectedButton() !== ui.Button.OK) return null;
+
+  var rawText = String(prompt.getResponseText() || "").trim();
+  var serials = Array.from(new Set(rawText.split(/[\s,，;；]+/).map(function (s) {
+    return s.trim();
+  }).filter(Boolean)));
+  if (serials.length === 0) {
+    ui.alert("未输入有效的序列号。");
+    return null;
+  }
+
+  var years = new Set();
+  var yearMonths = new Set();
+  var invalid = [];
+  serials.forEach(function (serial) {
+    var m = serial.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (!m) {
+      invalid.push(serial);
+      return;
+    }
+    var pmDate = m[1];
+    years.add(Number(pmDate.slice(0, 4)));
+    var ym = _pme_getYearMonth(pmDate);
+    if (/^\d{6}$/.test(ym)) yearMonths.add(ym);
+  });
+  if (invalid.length > 0) {
+    ui.alert("以下序列号格式不正确（应以 YYYY-MM-DD 开头，如 2026-10-29T1GR0313）：\n" + invalid.join(", "));
+    return null;
+  }
+
+  var targetYears = years.size > 0 ? Array.from(years) : [new Date().getFullYear()];
+  var res = _pme_runCalculation({
+    triggerType: "manual",
+    targetYear: targetYears.length === 1 ? targetYears[0] : targetYears,
+    selectedSerials: serials,
+    extraKpiMonths: Array.from(yearMonths),
+    functionName: "executePMERecalculateSerials",
+  }, "targeted");
+
+  ui.alert(_pme_formatManualRecalcAlert("指定序列号重算完成", res));
+  return res;
+}
+
+/**
+ * 方案 C 手工兜底入口 1（兼容入口）：若当前激活表为 Master Data，则直接重算选中行；
+ * 若在独立配置表（ScheduledTask「专项菜单」）中调用，则自动弹窗按序列号输入重算。
+ */
+function executePMERecalculateSelectedRows() {
+  var ui = SpreadsheetApp.getUi();
+  var activeSheet = null;
+  try {
+    activeSheet = SpreadsheetApp.getActiveSheet();
+  } catch (e) {
+    activeSheet = null;
+  }
+  if (!activeSheet || activeSheet.getName() !== _pme_CONFIG.masterDataSheetName) {
+    return executePMERecalculateSerials();
+  }
+
+  var range = activeSheet.getActiveRange();
+  if (!range) {
+    ui.alert("未检测到选中单元格。");
+    return null;
+  }
+  var startRow = Math.max(2, range.getRow());
+  var endRow = range.getLastRow();
+  if (endRow < 2) {
+    ui.alert("请选中第 2 行及以下的数据行（不能只选表头）。");
+    return null;
+  }
+
+  var rowValues = activeSheet.getRange(startRow, 1, endRow - startRow + 1, 12).getValues();
+  var serials = [];
+  var years = new Set();
+  var yearMonths = new Set();
+  rowValues.forEach(function (r) {
+    var serial = String(r[0] == null ? "" : r[0]).trim();
+    var pmDate = _pme_dateKey(r[2]);
+    var ym = String(r[11] == null ? "" : r[11]).trim();
+    if (serial) serials.push(serial);
+    if (/^\d{4}-/.test(pmDate)) years.add(Number(pmDate.slice(0, 4)));
+    if (/^\d{6}$/.test(ym)) yearMonths.add(ym);
+  });
+
+  if (serials.length === 0) {
+    ui.alert("选中行中没有有效的序列号。");
+    return null;
+  }
+
+  var targetYears = years.size > 0 ? Array.from(years) : [new Date().getFullYear()];
+  var res = _pme_runCalculation({
+    triggerType: "manual",
+    targetYear: targetYears.length === 1 ? targetYears[0] : targetYears,
+    selectedSerials: serials,
+    extraKpiMonths: Array.from(yearMonths),
+    functionName: "executePMERecalculateSelectedRows",
+  }, "targeted");
+
+  ui.alert(_pme_formatManualRecalcAlert("选中行重算完成", res));
+  return res;
+}
+
+/**
+ * 方案 C 手工兜底入口 2：按输入的保养月份 YearMonth（格式 YYYYMM，如 202611）重算该月全部记录。
+ * 可直接配置到「菜单设置」页供人工调用。
+ */
+function executePMERecalculateMonth() {
+  var ui = SpreadsheetApp.getUi();
+  var prompt = ui.prompt(
+    "按保养月份重算 PME",
+    "请输入要重算的保养月份 YearMonth（6位数字，例如 202611）：",
+    ui.ButtonSet.OK_CANCEL,
+  );
+  if (prompt.getSelectedButton() !== ui.Button.OK) return null;
+
+  var ym = String(prompt.getResponseText() || "").trim();
+  if (!/^\d{6}$/.test(ym)) {
+    ui.alert("格式不正确，请输入 6 位数字月份（例如 202611）。");
+    return null;
+  }
+
+  var ymYear = Number(ym.slice(0, 4));
+  var ymMonth = Number(ym.slice(4, 6));
+  if (ymMonth < 1 || ymMonth > 12) {
+    ui.alert("月份数值无效，请输入 01–12 之间的月份（例如 202611）。");
+    return null;
+  }
+  // 01 月按 20 日切点包含上年 12/21–12/31 保养计划，需同时纳入上年与当年计划
+  var targetYear = ymMonth === 1 ? [ymYear - 1, ymYear] : ymYear;
+  var res = _pme_runCalculation({
+    triggerType: "manual",
+    targetYear: targetYear,
+    recalcYearMonths: [ym],
+    functionName: "executePMERecalculateMonth",
+  }, "targeted");
+
+  ui.alert(_pme_formatManualRecalcAlert("月份 " + ym + " 重算完成", res));
+  return res;
 }
