@@ -98,7 +98,8 @@ function _cf_buildUserMap() {
     const email = String(row[CF_USERID_EMAIL_COL] || '').trim().toLowerCase();
     const supervisorEmail = String(row[CF_USERID_SUPERVISOR_COL] || '').trim().toLowerCase();
     const key = _cf_normalizeName(rawName);
-    if (key && !map[key]) {
+    // 同名记录优先保留有邮箱的一整条记录，避免前面的空记录遮挡后续有效记录。
+    if (key && (!map[key] || (!map[key].email && email))) {
       map[key] = { email: email, supervisorEmail: supervisorEmail, process: String(row[14] || '').trim() };
     }
   });
