@@ -1991,10 +1991,18 @@ function _pme_readSheetRowsByHeaders(sheet, requiredHeaders, sourceName) {
   return rows;
 }
 
-function _pme_filterAemRowsBySourceRange(rows, headerIndex, source, maxDateByMonth, rowCountByDate) {
+function _pme_filterAemRowsBySourceRange(rows, headerIndex, source, maxDateByMonth, rowCountByDate, options) {
   if (!Array.isArray(rows) || rows.length === 0) {
     throw new Error("AEM " + String(source && source.label || "来源") + " SourceData 为空");
   }
+
+  var opts = options || {};
+  var excludeDates = opts.excludeDates;
+  var rowCountStartDate = opts.rowCountStartDate ? _pme_dateKey(opts.rowCountStartDate) : "";
+  var seenDates = opts.seenDates;
+  var monthRanges = opts.monthRanges;
+  var fallbackBeforeDate = opts.fallbackBeforeDate ? _pme_dateKey(opts.fallbackBeforeDate) : "";
+  var stats = opts.stats;
 
   var start = _pme_dateKey(source && source.start);
   var end = source && source.end ? _pme_dateKey(source.end) : "";
@@ -2004,14 +2012,32 @@ function _pme_filterAemRowsBySourceRange(rows, headerIndex, source, maxDateByMon
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return false;
     if (start && dateKey < start) return false;
     if (end && dateKey > end) return false;
+    if (excludeDates && typeof excludeDates.has === "function" && excludeDates.has(dateKey)) {
+      return false;
+    }
+
+    var ym = dateKey.slice(0, 4) + dateKey.slice(5, 7);
     if (maxDateByMonth) {
-      var ym = dateKey.slice(0, 4) + dateKey.slice(5, 7);
       if (!maxDateByMonth[ym] || dateKey > maxDateByMonth[ym]) {
         maxDateByMonth[ym] = dateKey;
       }
     }
-    if (rowCountByDate) {
+    if (rowCountByDate && (!rowCountStartDate || dateKey >= rowCountStartDate)) {
       rowCountByDate[dateKey] = (rowCountByDate[dateKey] || 0) + 1;
+    }
+    if (seenDates && typeof seenDates.add === "function") {
+      seenDates.add(dateKey);
+    }
+    if (monthRanges) {
+      if (!monthRanges[ym]) {
+        monthRanges[ym] = { start: dateKey, end: dateKey };
+      } else {
+        if (dateKey < monthRanges[ym].start) monthRanges[ym].start = dateKey;
+        if (dateKey > monthRanges[ym].end) monthRanges[ym].end = dateKey;
+      }
+    }
+    if (stats && fallbackBeforeDate && dateKey < fallbackBeforeDate) {
+      stats.fallbackRows = (stats.fallbackRows || 0) + 1;
     }
     return true;
   });
@@ -2086,6 +2112,13 @@ function _pme_readAemSources(eligibleWorkcenters, asOfDate, readOptions) {
   var allRows = [];
   var sourceHeaders = null;
   var coverage = [];
+  var readSourceCount = 0;
+  var archivedDates = new Set();
+  var readWarnings = [];
+  var asOfKey = _pme_dateKey(asOfDate || _pme_getTodayDateKey());
+  var prevMonthEnd = _pme_previousMonthEnd(asOfKey);
+  var prevMonthStart = prevMonthEnd ? prevMonthEnd.slice(0, 7) + "-01" : "";
+  var prevYm = prevMonthEnd ? prevMonthEnd.slice(0, 4) + prevMonthEnd.slice(5, 7) : "";
   var maxDateByMonth = {};
   var currentMonthRowCountByDate = null;
   var requiredHeaders = [
@@ -2117,17 +2150,61 @@ function _pme_readAemSources(eligibleWorkcenters, asOfDate, readOptions) {
     if (rows.length === 0) throw new Error("AEM " + source.label + " SourceData 为空");
 
     var headerIndex = _pme_requireHeaders(rows[0], requiredHeaders, "AEM " + source.label + " SourceData");
+    var isCurrentMonthSource = source.dynamicStart === "currentMonthStart";
     var countByDate = null;
-    if (source.dynamicStart === "currentMonthStart") {
+    if (isCurrentMonthSource) {
       currentMonthRowCountByDate = {};
       countByDate = currentMonthRowCountByDate;
     }
-    var sourceRows = _pme_filterAemRowsBySourceRange(rows, headerIndex, source, maxDateByMonth, countByDate);
+
+    var sourceMonthRanges = {};
+    var filterStats = { fallbackRows: 0 };
+    var effectiveSource = source;
+    var filterOptions = {
+      monthRanges: sourceMonthRanges,
+    };
+
+    if (isCurrentMonthSource) {
+      filterOptions.rowCountStartDate = source.start;
+      var prevMonthArchiveComplete = Boolean(prevYm && maxDateByMonth[prevYm] && maxDateByMonth[prevYm] >= prevMonthEnd);
+      if (prevYm && prevMonthStart && !prevMonthArchiveComplete) {
+        effectiveSource = {};
+        Object.keys(source).forEach(function (key) {
+          effectiveSource[key] = source[key];
+        });
+        effectiveSource.start = prevMonthStart;
+        filterOptions.excludeDates = archivedDates;
+        filterOptions.fallbackBeforeDate = source.start;
+        filterOptions.stats = filterStats;
+      }
+    } else {
+      filterOptions.seenDates = archivedDates;
+    }
+
+    var sourceRows = _pme_filterAemRowsBySourceRange(
+      rows,
+      headerIndex,
+      effectiveSource,
+      maxDateByMonth,
+      countByDate,
+      filterOptions,
+    );
     sourceRows = _pme_filterAemRowsByWorkcenters(sourceRows, headerIndex, sourceWorkcenters);
-    coverage.push({
-      start: _pme_dateKey(source.start || ""),
-      end: _pme_dateKey(source.end || ""),
+    readSourceCount++;
+
+    if (isCurrentMonthSource && filterStats.fallbackRows > 0) {
+      readWarnings.push(
+        "上月(" + prevYm + ")尚未完整切入季度归档，已自动从当前月表兜底读取 " + filterStats.fallbackRows + " 行",
+      );
+    }
+
+    Object.keys(sourceMonthRanges).sort().forEach(function (ym) {
+      coverage.push({
+        start: sourceMonthRanges[ym].start,
+        end: sourceMonthRanges[ym].end,
+      });
     });
+
     if (!sourceHeaders) {
       sourceHeaders = rows[0].slice();
       allRows.push(sourceHeaders);
@@ -2145,7 +2222,8 @@ function _pme_readAemSources(eligibleWorkcenters, asOfDate, readOptions) {
     coverage: coverage,
     maxDateByMonth: maxDateByMonth,
     currentMonthRowCountByDate: currentMonthRowCountByDate,
-    readSourceCount: coverage.length,
+    readWarnings: readWarnings,
+    readSourceCount: readSourceCount,
     totalSourceCount: allResolvedSources.length,
   };
 }
@@ -2238,6 +2316,9 @@ function _pme_loadSourceData(targetYear, asOfDate, options) {
 
   var eligibleWorkcenters = _pme_buildEligibleWorkcenters(pmPlans);
   var aem = _pme_readAemSources(eligibleWorkcenters, resolvedAsOfDate, readOptions);
+  if (Array.isArray(aem.readWarnings) && aem.readWarnings.length > 0) {
+    loadWarnings = loadWarnings.concat(aem.readWarnings);
+  }
   var completenessCheck = _pme_checkCurrentMonthCompleteness(aem.currentMonthRowCountByDate, resolvedAsOfDate);
 
   // 月初月结防呆：若处于关账锁定日前（如 1–5 日），但上月归档尚未切入季度表，跳过所有已达生产记录的滚动重算，避免误降级

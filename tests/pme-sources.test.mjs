@@ -128,7 +128,7 @@ function makeSheet(rows) {
   };
 }
 
-test('2026-11-09：按 Q4 归档 + 当前月两个来源读取，并返回覆盖区间', () => {
+test('2026-11-09：按 Q4 归档 + 当前月两个来源读取，并返回实际数据覆盖区间', () => {
   const opened = [];
   globalThis.SpreadsheetApp = {
     openById: (id) => {
@@ -142,14 +142,138 @@ test('2026-11-09：按 Q4 归档 + 当前月两个来源读取，并返回覆盖
 
   assert.ok(opened.includes(Q4_ARCHIVE_ID), '应读取 2026Q4 归档');
   assert.ok(opened.includes(CURRENT_MONTH_ID), '应读取当前月快照');
+  assert.ok(result.readSourceCount >= 2, '应记录实际读取来源数量');
   assert.ok(
-    result.coverage.some((range) => range.start === '2026-10-01' && range.end === '2026-10-31'),
-    '覆盖区间应包含 10 月',
+    result.coverage.some((range) => range.start === '2026-10-15' && range.end === '2026-10-15'),
+    '覆盖区间应记录 10 月实际读到的日期范围',
   );
   assert.ok(
-    result.coverage.some((range) => range.start === '2026-11-01' && range.end === ''),
-    '覆盖区间应包含 11 月（开放结束）',
+    result.coverage.some((range) => range.start === '2026-11-05' && range.end === '2026-11-05'),
+    '覆盖区间应记录 11 月实际读到的日期范围',
   );
+});
+
+test('12月运行且11月未切入Q4归档：自动从当前月表兜底读取上月数据并提示告警', () => {
+  const rowsBySource = {
+    [Q4_ARCHIVE_ID]: [FULL_HEADERS.slice(), makeAemRow('2026-10-15')],
+    [CURRENT_MONTH_ID]: [
+      FULL_HEADERS.slice(),
+      makeAemRow('2026-11-24'),
+      makeAemRow('2026-12-03'),
+    ],
+  };
+  globalThis.SpreadsheetApp = {
+    openById: (id) => {
+      const rows = rowsBySource[id] || [FULL_HEADERS.slice(), makeAemRow(DATE_BY_SOURCE[id])];
+      return { getSheetByName: (name) => (name === 'SourceData' ? makeSheet(rows) : null) };
+    },
+  };
+
+  const result = _pme_readAemSources(new Set(['T1AFT308']), '2026-12-07');
+  const prodDateIndex = result.headerIndex.ProdDate;
+  const loadedDates = result.rows.slice(1).map((row) => row[prodDateIndex]);
+
+  assert.ok(loadedDates.includes('2026-10-15'), '应包含 10 月归档数据');
+  assert.ok(loadedDates.includes('2026-11-24'), '应兜底读取当前月表中的 11 月数据');
+  assert.ok(loadedDates.includes('2026-12-03'), '应包含 12 月数据');
+  assert.ok(
+    result.coverage.some((range) => range.start === '2026-11-24' && range.end === '2026-11-24'),
+    '覆盖区间应包含兜底读到的 11 月区间',
+  );
+  assert.deepEqual(result.currentMonthRowCountByDate, { '2026-12-03': 1 }, '当月完整性统计仅统计 12 月');
+  assert.ok(
+    result.readWarnings.some((msg) => msg.includes('202611') && msg.includes('兜底读取 1 行')),
+    '应产生上月兜底读取告警',
+  );
+});
+
+test('部分切档去重防重复：归档表已有日期不被当前月表重复叠加', () => {
+  const rowsBySource = {
+    [Q4_ARCHIVE_ID]: [FULL_HEADERS.slice(), makeAemRow('2026-11-10')],
+    [CURRENT_MONTH_ID]: [
+      FULL_HEADERS.slice(),
+      makeAemRow('2026-11-10'),
+      makeAemRow('2026-11-24'),
+      makeAemRow('2026-12-03'),
+    ],
+  };
+  globalThis.SpreadsheetApp = {
+    openById: (id) => {
+      const rows = rowsBySource[id] || [FULL_HEADERS.slice(), makeAemRow(DATE_BY_SOURCE[id])];
+      return { getSheetByName: (name) => (name === 'SourceData' ? makeSheet(rows) : null) };
+    },
+  };
+
+  const result = _pme_readAemSources(new Set(['T1AFT308']), '2026-12-07');
+  const prodDateIndex = result.headerIndex.ProdDate;
+  const loadedDates = result.rows.slice(1).map((row) => row[prodDateIndex]);
+
+  assert.equal(
+    loadedDates.filter((d) => d === '2026-11-10').length,
+    1,
+    '2026-11-10 在归档与当前月表同时存在时只保留 1 条',
+  );
+  assert.equal(loadedDates.filter((d) => d === '2026-11-24').length, 1, '未归档日期正常兜底保留');
+  assert.ok(
+    result.readWarnings.some((msg) => msg.includes('兜底读取 1 行')),
+    'fallbackRows 仅计入未归档的 1 行',
+  );
+});
+
+test('11月在两张表均缺失时：覆盖区间不含11月，不误标未匹配到保养记录', () => {
+  const rowsBySource = {
+    [Q4_ARCHIVE_ID]: [
+      FULL_HEADERS.slice(),
+      makeAemRow('2026-10-15'),
+      makeAemRow('2026-10-31'),
+    ],
+    [CURRENT_MONTH_ID]: [
+      FULL_HEADERS.slice(),
+      makeAemRow('2026-12-01'),
+      makeAemRow('2026-12-06'),
+    ],
+  };
+  globalThis.SpreadsheetApp = {
+    openById: (id) => {
+      const rows = rowsBySource[id] || [FULL_HEADERS.slice(), makeAemRow(DATE_BY_SOURCE[id])];
+      return { getSheetByName: (name) => (name === 'SourceData' ? makeSheet(rows) : null) };
+    },
+  };
+
+  const aem = _pme_readAemSources(new Set(['T1AFT308']), '2026-12-07');
+  assert.equal(_pme_isDateCoveredBySources('2026-11-24', aem.coverage), false, '11 月不在实际覆盖区间内');
+  assert.equal(_pme_isDateCoveredBySources('2026-10-20', aem.coverage), true, '10 月在实际覆盖区间内');
+  assert.equal(_pme_isDateCoveredBySources('2026-12-03', aem.coverage), true, '12 月在实际覆盖区间内');
+
+  const calcResult = _pme_calculateMasterRows({
+    pmPlans: [Object.assign({}, PLAN, { serialNo: '2026-11-24T1AFT308', pmDate: '2026-11-24' })],
+    aemRows: aem.rows,
+    aemHeaderIndex: aem.headerIndex,
+    aemCoverage: aem.coverage,
+    exclusionRules: [],
+    tfTypeMap: {},
+  });
+  assert.deepEqual(calcResult.unmatchedPlanSerials, [], '实际未覆盖月份的计划不记入 unmatchedPlanSerials');
+});
+
+test('单表跨月缺口防御：按月拆分实际覆盖区间，中间缺月不误判为已覆盖', () => {
+  const rowsBySource = {
+    [Q4_ARCHIVE_ID]: [
+      FULL_HEADERS.slice(),
+      makeAemRow('2026-10-15'),
+      makeAemRow('2026-12-05'),
+    ],
+    [CURRENT_MONTH_ID]: [FULL_HEADERS.slice(), makeAemRow('2026-12-06')],
+  };
+  globalThis.SpreadsheetApp = {
+    openById: (id) => {
+      const rows = rowsBySource[id] || [FULL_HEADERS.slice(), makeAemRow(DATE_BY_SOURCE[id])];
+      return { getSheetByName: (name) => (name === 'SourceData' ? makeSheet(rows) : null) };
+    },
+  };
+
+  const result = _pme_readAemSources(new Set(['T1AFT308']), '2026-12-07');
+  assert.equal(_pme_isDateCoveredBySources('2026-11-20', result.coverage), false);
 });
 
 // ===== 覆盖度防御：来源没覆盖的月份不写「未匹配」 =====
