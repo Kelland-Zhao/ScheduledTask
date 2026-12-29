@@ -1611,6 +1611,7 @@ function _pme_upsertMasterData(existingRows, calculatedRows, pmPlans, targetYear
 
     if (incrementalLikeMode) {
       var incrementalRows = [current[0]];
+      var incrementalRowIndexByKey = {};
       current.slice(1).forEach(function (row) {
         var pmDate = _pme_dateKey(row[pmDateColumn]);
         var workcenter = workcenterColumn === undefined ? "" : row[workcenterColumn];
@@ -1631,7 +1632,25 @@ function _pme_upsertMasterData(existingRows, calculatedRows, pmPlans, targetYear
             upsertWarnings.push("PM计划已取消但存在人工填写内容，保留原行待确认: " + rowSerial);
           }
         }
-        incrementalRows.push(row);
+        var dedupKey = identityKey || rowSerial;
+        if (dedupKey) {
+          if (incrementalRowIndexByKey[dedupKey] === undefined) {
+            incrementalRowIndexByKey[dedupKey] = incrementalRows.length;
+            incrementalRows.push(row);
+          } else {
+            _pme_mergeManualFields(
+              incrementalRows[incrementalRowIndexByKey[dedupKey]],
+              row,
+              manualColumns,
+              masterHeaderIndex,
+            );
+            if (upsertWarnings) {
+              upsertWarnings.push("Master Data 增量去重合并冗余行: " + (rowSerial || dedupKey));
+            }
+          }
+        } else {
+          incrementalRows.push(row);
+        }
       });
       current = incrementalRows;
     } else {
@@ -2370,6 +2389,10 @@ function _pme_writeMasterDataRows(sheet, rows) {
   });
   var existingLastRow = typeof sheet.getLastRow === "function" ? sheet.getLastRow() : values.length;
   if (existingLastRow > values.length && typeof sheet.deleteRows === "function") {
+    var activeFilter = typeof sheet.getFilter === "function" ? sheet.getFilter() : null;
+    if (activeFilter && typeof activeFilter.remove === "function") {
+      activeFilter.remove();
+    }
     sheet.deleteRows(values.length + 1, existingLastRow - values.length);
   }
   _pme_ensureMasterDataSheetCapacity(sheet, values.length, width);
@@ -2644,6 +2667,17 @@ function _pme_writeMasterDataIncremental(sheet, existingRows, mergedRows) {
     deleteStart = null;
     deleteCount = 0;
   };
+  var rowCountBeforeDelete = null;
+  if (plan.deletedCount > 0) {
+    var activeFilter = typeof sheet.getFilter === "function" ? sheet.getFilter() : null;
+    if (activeFilter && typeof activeFilter.remove === "function") {
+      activeFilter.remove();
+      if (typeof SpreadsheetApp !== "undefined" && typeof SpreadsheetApp.flush === "function") {
+        SpreadsheetApp.flush();
+      }
+    }
+    rowCountBeforeDelete = typeof sheet.getLastRow === "function" ? sheet.getLastRow() : null;
+  }
   deleteRows.forEach(function (rowNumber) {
     if (deleteStart === null) {
       deleteStart = rowNumber;
@@ -2658,6 +2692,21 @@ function _pme_writeMasterDataIncremental(sheet, existingRows, mergedRows) {
     }
   });
   flushDeleteRange();
+  if (plan.deletedCount > 0) {
+    if (typeof SpreadsheetApp !== "undefined" && typeof SpreadsheetApp.flush === "function") {
+      SpreadsheetApp.flush();
+    }
+    if (rowCountBeforeDelete !== null && typeof sheet.getLastRow === "function") {
+      var rowCountAfterDelete = sheet.getLastRow();
+      if (rowCountBeforeDelete - rowCountAfterDelete !== plan.deletedCount) {
+        throw new Error(
+          "Master Data 增量删行校验失败：预期删除 " + plan.deletedCount +
+          " 行，实际减少 " + (rowCountBeforeDelete - rowCountAfterDelete) +
+          " 行，已中止写入以防行号错位"
+        );
+      }
+    }
+  }
 
   var requiredRows = (existingRows || []).length - plan.deletedCount + plan.appendRows.length;
   _pme_ensureMasterDataSheetCapacity(sheet, requiredRows, plan.width);
