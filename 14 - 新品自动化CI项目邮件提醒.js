@@ -264,16 +264,27 @@ function sendMilestoneEmail(entry, todayStr, userLookup) {
     ccList.push(kellandEmail);
   }
 
+  if (typeof filterActiveEmails === "function") {
+    toList = filterActiveEmails(toList);
+    ccList = filterActiveEmails(ccList);
+  }
+  if (toList.length === 0) {
+    console.warn("Milestone邮件跳过：过滤停用邮箱后无有效收件人");
+    return;
+  }
+
   var hasOverdue = overdueItems.length > 0;
   var subject = hasOverdue
     ? "【项目逾期】有 " + overdueItems.length + " 个Milestone已逾期"
     : "【项目临期】有 " + upcomingItems.length + " 个Milestone即将到期";
 
-  GmailApp.sendEmail(toList.join(","), subject, "请使用支持HTML的邮件客户端查看此邮件。", {
+  var mailOptions = {
     htmlBody: generateMilestoneEmailContent(entry.leaderName, isNewProduct, overdueItems, upcomingItems, todayStr),
-    cc: ccList.join(","),
     name: "项目Milestone提醒系统"
-  });
+  };
+  if (ccList.length > 0) mailOptions.cc = ccList.join(",");
+
+  GmailApp.sendEmail(toList.join(","), subject, "请使用支持HTML的邮件客户端查看此邮件。", mailOptions);
 }
 
 function generateMilestoneEmailContent(leaderName, isNewProduct, overdueItems, upcomingItems, todayStr) {

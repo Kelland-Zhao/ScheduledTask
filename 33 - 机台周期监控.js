@@ -292,8 +292,9 @@ function _mc_getSCRecipients() {
       if (emails.indexOf(jVal) < 0) emails.push(jVal);
     }
   }
-  console.log("S&C 收件人: " + emails.length + " 人");
-  return emails;
+  var active = typeof filterActiveEmails === "function" ? filterActiveEmails(emails) : emails;
+  console.log("S&C 收件人: " + active.length + " 人");
+  return active;
 }
 
 /**
@@ -315,8 +316,9 @@ function _mc_getAlarmRecipients() {
       if (emails.indexOf(jVal) < 0) emails.push(jVal);
     }
   }
-  console.log("报警收件人(IDL+S&C): " + emails.length + " 人");
-  return emails;
+  var active = typeof filterActiveEmails === "function" ? filterActiveEmails(emails) : emails;
+  console.log("报警收件人(IDL+S&C): " + active.length + " 人");
+  return active;
 }
 
 /**

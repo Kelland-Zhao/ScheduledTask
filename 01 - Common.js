@@ -201,6 +201,37 @@ function escapeHtml(str) {
   return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+// ========== 停用邮箱过滤 ==========
+var INACTIVE_EMAIL_BLACKLIST = [
+  "yanjun_wang@colpal.com",
+  "rey_zhang@colpal.com",
+  "michael_tao@colpal.com"
+];
+
+/**
+ * 过滤停用邮箱并按小写去重，保持原始顺序
+ * @param {string[]} emails
+ * @returns {string[]}
+ */
+function filterActiveEmails(emails) {
+  if (!Array.isArray(emails)) return [];
+  var blocked = {};
+  for (var i = 0; i < INACTIVE_EMAIL_BLACKLIST.length; i++) {
+    blocked[String(INACTIVE_EMAIL_BLACKLIST[i] || "").trim().toLowerCase()] = true;
+  }
+  var seen = {};
+  var result = [];
+  for (var j = 0; j < emails.length; j++) {
+    var raw = String(emails[j] || "").trim();
+    if (!raw) continue;
+    var key = raw.toLowerCase();
+    if (blocked[key] || seen[key]) continue;
+    seen[key] = true;
+    result.push(raw);
+  }
+  return result;
+}
+
 // ========== Gmail 发送 ==========
 function sendMail(to, subject, htmlBody, cc) {
   const options = { htmlBody: htmlBody, name: "SmartMeeting Alert" };

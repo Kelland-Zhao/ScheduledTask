@@ -955,7 +955,13 @@ function _ur_getProcessRecipients(payload, nameToUser, processToAdmins) {
     });
   });
 
-  return { to: Object.keys(toSet), cc: Object.keys(ccSet) };
+  var toList = Object.keys(toSet);
+  var ccList = Object.keys(ccSet);
+  if (typeof filterActiveEmails === 'function') {
+    toList = filterActiveEmails(toList);
+    ccList = filterActiveEmails(ccList);
+  }
+  return { to: toList, cc: ccList };
 }
 
 /** 按工序发送邮件 */
