@@ -83,15 +83,21 @@ function backupInspectionRecords(e) {
       return;
     }
 
-    // 5. 源表批量替换：清空 → 回写保留行
+    // 5. 源表批量替换：移除筛选器 → 清空 → 回写保留行
+    var existingFilter = typeof sourceSheet.getFilter === "function" ? sourceSheet.getFilter() : null;
+    if (existingFilter) {
+      existingFilter.remove();
+    }
     sourceSheet.clearContents();
     _pc_writeChunked(sourceSheet, keepRows, colCount);
 
-    // 清理多余空白行
+    // 清理多余空白行（保留至少 1 行非冻结行，防止触发无法删除全部非冻结行报错）
     var newLastRow = keepRows.length;
+    var frozenRows = typeof sourceSheet.getFrozenRows === "function" ? sourceSheet.getFrozenRows() : 1;
+    var keepGridRows = Math.max(newLastRow, frozenRows + 1);
     var maxRows = sourceSheet.getMaxRows();
-    if (maxRows - newLastRow > 500) {
-      sourceSheet.deleteRows(newLastRow + 1, maxRows - newLastRow);
+    if (maxRows - keepGridRows > 500) {
+      sourceSheet.deleteRows(keepGridRows + 1, maxRows - keepGridRows);
     }
 
     writeLog("backupInspectionRecords", "成功",

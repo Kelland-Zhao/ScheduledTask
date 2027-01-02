@@ -54,6 +54,19 @@ function backupPMRecords(e) {
       return;
     }
 
+    var backupData = [header].concat(prevYearRows);
+    var backupSanitized = _pm_sanitizeRowsForSheets(backupData);
+    if (!backupSanitized.ok) {
+      writeLog("backupPMRecords", "异常", "备份前校验超限: " + backupSanitized.reason, triggerLabel, "");
+      return;
+    }
+
+    var keepSanitized = _pm_sanitizeRowsForSheets(keepRows);
+    if (!keepSanitized.ok) {
+      writeLog("backupPMRecords", "异常", "保留行回写前校验超限（已中止，未清空源表）: " + keepSanitized.reason, triggerLabel, "");
+      return;
+    }
+
     // 3. 创建备份文件 + 写入上年数据
     var timestamp = Utilities.formatDate(now, currentTimeZone, "yyyy-MM-dd HH:mm:ss");
     var backupFileName = "EDS_DPM_" + prevYear + "_备份时间:" + timestamp;
@@ -71,8 +84,7 @@ function backupPMRecords(e) {
       }
     }
 
-    var backupData = [header].concat(prevYearRows);
-    _pm_writeChunked(backupSheet, backupData, colCount);
+    _pm_writeChunked(backupSheet, backupSanitized.rows, colCount);
 
     // 4. 验证备份
     var backupRowCount = backupSheet.getLastRow() - 1;
@@ -83,25 +95,78 @@ function backupPMRecords(e) {
       return;
     }
 
-    // 5. 源表批量替换：清空 → 回写保留行
+    // 5. 源表批量替换：移除筛选器 → 清空 → 回写保留行
+    var existingFilter = typeof sourceSheet.getFilter === "function" ? sourceSheet.getFilter() : null;
+    if (existingFilter) {
+      existingFilter.remove();
+    }
     sourceSheet.clearContents();
-    _pm_writeChunked(sourceSheet, keepRows, colCount);
+    _pm_writeChunked(sourceSheet, keepSanitized.rows, colCount);
 
-    // 清理多余空白行
-    var newLastRow = keepRows.length;
+    // 清理多余空白行（保留至少 1 行非冻结行，防止触发无法删除全部非冻结行报错）
+    var newLastRow = keepSanitized.rows.length;
+    var frozenRows = typeof sourceSheet.getFrozenRows === "function" ? sourceSheet.getFrozenRows() : 1;
+    var keepGridRows = Math.max(newLastRow, frozenRows + 1);
     var maxRows = sourceSheet.getMaxRows();
-    if (maxRows - newLastRow > 500) {
-      sourceSheet.deleteRows(newLastRow + 1, maxRows - newLastRow);
+    if (maxRows - keepGridRows > 500) {
+      sourceSheet.deleteRows(keepGridRows + 1, maxRows - keepGridRows);
     }
 
+    var compactNote = keepSanitized.compactedCount > 0 ? ("；无损压缩超长单元格 " + keepSanitized.compactedCount + " 处") : "";
     writeLog("backupPMRecords", "成功",
-      backupFileName + " 已剪切 " + prevYearRows.length + " 行",
+      backupFileName + " 已剪切 " + prevYearRows.length + " 行" + compactNote,
       triggerLabel, "");
 
   } catch (err) {
     writeLog("backupPMRecords", "异常", "备份失败: " + err.message, triggerLabel, "");
     console.error("backupPMRecords error:", err);
   }
+}
+
+/**
+ * 写表前校验单单元格 50,000 字符上限：
+ * 超限时尝试无损剥离 JSON 数组对象中的空字符串键（""）；仍超限则返回 ok=false 中止清空源表。
+ */
+function _pm_sanitizeRowsForSheets(rows) {
+  var LIMIT = 50000;
+  var out = [];
+  var compactedCount = 0;
+  for (var r = 0; r < rows.length; r++) {
+    var row = rows[r].slice();
+    for (var c = 0; c < row.length; c++) {
+      var val = row[c];
+      if (typeof val === "string" && val.length > LIMIT) {
+        var compacted = val;
+        try {
+          var parsed = JSON.parse(val);
+          if (Array.isArray(parsed)) {
+            var stripped = parsed.map(function (item) {
+              if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+              var clean = {};
+              var keys = Object.keys(item);
+              for (var k = 0; k < keys.length; k++) {
+                if (item[keys[k]] !== "") clean[keys[k]] = item[keys[k]];
+              }
+              return clean;
+            });
+            compacted = JSON.stringify(stripped);
+          }
+        } catch (e) {
+          // 非 JSON 保持原值
+        }
+        if (compacted.length > LIMIT) {
+          return {
+            ok: false,
+            reason: "第 " + (r + 1) + " 行第 " + (c + 1) + " 列（" + String(row[0] || "") + "）长度 " + compacted.length + " 仍超过 50000 字符上限"
+          };
+        }
+        row[c] = compacted;
+        compactedCount++;
+      }
+    }
+    out.push(row);
+  }
+  return { ok: true, rows: out, compactedCount: compactedCount };
 }
 
 /** 解析日期值（兼容 Date 对象、ISO 字符串、YYYY-M-D 字符串） */
