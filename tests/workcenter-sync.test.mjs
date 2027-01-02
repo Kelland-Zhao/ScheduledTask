@@ -928,3 +928,25 @@ test('维护提醒：手动测试入口只读生产表、只发操作者', () =>
   assert.ok(mails[0].subject.includes('测试'));
   assert.ok(mails[0].options.htmlBody.includes('V1FTA701'));
 });
+
+test('21 列 Workcenter：同步保留 U 列「当前模具号」且空模具号不误报维护提醒', () => {
+  const WC_HEADERS_21 = WC_HEADERS.concat(['当前模具号']);
+  const r1 = new Array(21).fill('');
+  r1[0] = 'H1HTA755'; r1[1] = '6AX'; r1[12] = '6AX'; r1[13] = 'HIM'; r1[14] = 'NA'; r1[15] = '6AX'; r1[16] = '甲'; r1[17] = '乙'; r1[20] = 'M3IM0087';
+  const r2 = new Array(21).fill('');
+  r2[0] = 'H1HTA759'; r2[1] = '3AX'; r2[12] = '3AX'; r2[13] = 'HIM'; r2[14] = 'NA'; r2[15] = '3AX'; r2[16] = '甲'; r2[17] = '乙'; r2[20] = '';
+  setup({
+    line: [lineRow('H1HTA755', '6AX', '正常', 'H1HTA755'), lineRow('H1HTA759', '3AX', '正常', 'H1HTA759')],
+    workcenterHeaders: WC_HEADERS_21,
+    workcenter: [r1, r2],
+    userID: USER_FIXTURE,
+  });
+
+  globalThis.syncWorkcenterData({ triggerType: 'scheduled' });
+
+  const after = dataRows(workcenterSheet());
+  assert.equal(after.length, 2);
+  assert.equal(after[0][20], 'M3IM0087', '有值的 U 列当前模具号须完整保留');
+  assert.equal(after[1][20], '', '空 U 列当前模具号保持空');
+  assert.equal(mails.length, 0, 'M-R 均已填写且空模具号不应触发维护提醒邮件');
+});
